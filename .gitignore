@@ -1,0 +1,8 @@
+# Local environment configuration (contains private infrastructure details)
+samba-ad.conf
+
+# Logs and local runtime/deployment state
+*.log
+*.log.*
+/.state/
+/deployment-state/

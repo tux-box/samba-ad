@@ -1,0 +1,13 @@
+# Copy this file to samba-ad.conf and edit it for your environment.
+# Do not commit samba-ad.conf; it contains environment-specific infrastructure details.
+
+DOMAIN="example.internal"
+REALM="EXAMPLE.INTERNAL"
+NETBIOS="EXAMPLE"
+HOST="dc1"
+DC_IP="192.0.2.10"
+INTERFACE="ens192"
+DNS_FORWARDER="192.0.2.53"
+
+# Local deployment state and rollback data. Keep outside the Git repository.
+STATE_DIR="/var/lib/samba-ad-deployment"
