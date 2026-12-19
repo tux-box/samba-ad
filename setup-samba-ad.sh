@@ -30,7 +30,7 @@ for c in hostnamectl nmcli ip rpm dnf tar awk grep sed systemctl firewall-cmd py
 done
 
 [[ -r /etc/fedora-release ]] || die "This script is intended for Fedora Server 45."
-grep -qE 'Fedora release 45([.]|$)' /etc/fedora-release || die "Expected Fedora 45; found: $(cat /etc/fedora-release)"
+grep -qE '^Fedora release 45([[:space:].]|$)' /etc/fedora-release || die "Expected Fedora 45; found: $(cat /etc/fedora-release)"
 [[ "$DOMAIN" =~ ^[A-Za-z0-9.-]+$ ]] || die "Invalid DOMAIN in config."
 [[ "$REALM" =~ ^[A-Z0-9.-]+$ ]] || die "Invalid REALM in config."
 [[ "$NETBIOS" =~ ^[A-Za-z0-9-]{1,15}$ ]] || die "NETBIOS must be 1-15 letters, digits, or hyphens."
