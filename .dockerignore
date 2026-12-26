@@ -1,0 +1,11 @@
+# Not needed in the image build context
+.env
+.git
+.gitignore
+.freebuff
+**/__pycache__
+*.pyc
+*.log
+*.tmp
+*.md
+data/

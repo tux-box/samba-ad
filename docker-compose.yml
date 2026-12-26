@@ -1,0 +1,78 @@
+name: samba-ad
+
+services:
+  samba-ad:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: samba-ad-web:latest
+    container_name: samba-ad
+    hostname: ${DC_HOSTNAME:-dc1}
+    restart: unless-stopped
+    # Samba stores NT ACLs for sysvol in the security.* xattr namespace.
+    # CAP_SYS_ADMIN is required to write those attributes inside the container.
+    cap_add:
+      - SYS_ADMIN
+    environment:
+      DOMAIN: ${DOMAIN:-example.internal}
+      REALM: ${REALM:-EXAMPLE.INTERNAL}
+      NETBIOS: ${NETBIOS:-EXAMPLE}
+      DC_HOSTNAME: ${DC_HOSTNAME:-dc1}
+      # Leave ADMIN_PASSWORD empty to get a random password on first start.
+      # Read it with: docker compose logs samba-ad | grep -i password
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      DNS_FORWARDER: ${DNS_FORWARDER:-1.1.1.1}
+      TZ: ${TZ:-UTC}
+      BACKUP_ENABLED: ${BACKUP_ENABLED:-true}
+      BACKUP_INTERVAL_HOURS: ${BACKUP_INTERVAL_HOURS:-24}
+      BACKUP_KEEP: ${BACKUP_KEEP:-7}
+      # Web console inside the container (scripts/run-web.sh).
+      WEB_BIND: 0.0.0.0
+      WEB_PORT: 8080
+    networks:
+      adnet:
+        ipv4_address: ${DC_IP:-172.30.0.2}
+    ports:
+      # Web console
+      - "${WEB_PORT:-8080}:8080"
+      # Directory and file services published on alternative host ports so
+      # they do not collide with services already using 53/445 on the host.
+      - "${LDAP_PORT:-1389}:389"
+      - "${LDAPS_PORT:-1636}:636"
+      - "${SMB_PORT:-1445}:445"
+      - "${DNS_PORT:-15353}:53/udp"
+      - "${DNS_PORT:-15353}:53/tcp"
+      - "${KERBEROS_PORT:-1088}:88/tcp"
+      - "${KERBEROS_PORT:-1088}:88/udp"
+    volumes:
+      - samba-data:/var/lib/samba
+      - samba-etc:/etc/samba
+      - samba-logs:/var/log/samba
+      - samba-shares:/srv/samba/shares
+      - samba-backups:/var/backups/samba-ad
+      - web-data:/var/lib/samba-web
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - "ss -ltn | grep -q ':8080 ' && samba-tool domain info 127.0.0.1 >/dev/null 2>&1"
+      interval: 30s
+      timeout: 15s
+      retries: 5
+      start_period: 90s
+
+networks:
+  adnet:
+    name: samba-ad-net
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+          gateway: 172.30.0.1
+
+volumes:
+  samba-data:
+  samba-etc:
+  samba-logs:
+  samba-shares:
+  samba-backups:
+  web-data:

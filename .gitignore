@@ -1,8 +1,15 @@
-# Local environment configuration (contains private infrastructure details)
-samba-ad.conf
+# Local configuration and secrets
+.env
+/data/
+*.tmp
 
-# Logs and local runtime/deployment state
+# Logs
 *.log
 *.log.*
-/.state/
-/deployment-state/
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Desktop tool state
+.freebuff

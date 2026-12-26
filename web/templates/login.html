@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in - Samba AD Console</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="login-page">
+  <div class="login-wrap">
+    <div class="login-card">
+      <div class="login-brand">
+        <span class="brand-logo">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>
+        </span>
+        <div>
+          <h1>Samba AD Console</h1>
+          <p>Domain administration for <strong>{{ domain }}</strong></p>
+        </div>
+      </div>
+      <form id="loginForm" class="login-form" autocomplete="on">
+        <div class="field">
+          <label for="username">Username</label>
+          <input class="input" id="username" name="username" type="text" placeholder="Administrator" autocomplete="username" required autofocus>
+          <div class="hint">NetBIOS domain: {{ netbios }} &middot; Realm: {{ realm }}</div>
+        </div>
+        <div class="field">
+          <label for="password">Password</label>
+          <input class="input" id="password" name="password" type="password" autocomplete="current-password" required>
+        </div>
+        <div class="login-error" id="loginError" hidden></div>
+        <button class="btn btn-primary btn-block" id="loginBtn" type="submit">Sign in</button>
+      </form>
+      <p class="login-note">Use an account that is a member of Domain Admins or Enterprise Admins.</p>
+    </div>
+    <p class="login-foot">Samba AD DC &middot; {{ realm }}</p>
+  </div>
+  <script>
+    (function () {
+      var form = document.getElementById('loginForm');
+      var errorBox = document.getElementById('loginError');
+      var button = document.getElementById('loginBtn');
+      form.addEventListener('submit', async function (event) {
+        event.preventDefault();
+        errorBox.hidden = true;
+        button.disabled = true;
+        button.textContent = 'Signing in...';
+        try {
+          var response = await fetch('/api/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
+            body: JSON.stringify({
+              username: form.username.value.trim(),
+              password: form.password.value
+            })
+          });
+          var payload = await response.json().catch(function () { return {}; });
+          if (!response.ok || !payload.ok) {
+            throw new Error(payload.error || 'Sign in failed (' + response.status + ')');
+          }
+          window.location.href = '/';
+        } catch (error) {
+          errorBox.textContent = error.message;
+          errorBox.hidden = false;
+          button.disabled = false;
+          button.textContent = 'Sign in';
+          form.password.focus();
+        }
+      });
+    })();
+  </script>
+</body>
+</html>
