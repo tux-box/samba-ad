@@ -31,6 +31,7 @@ Where to start:
 - [Option A: Docker container](#option-a-docker-container)
 - [Option B: Podman container on Fedora](#option-b-podman-container-on-fedora)
 - [Option C: Direct install (Debian, Ubuntu or Fedora host)](#option-c-direct-install-debian-ubuntu-or-fedora-host)
+- [Ports](#ports)
 - [Networking and DNS](#networking-and-dns)
 - [Firewall configuration](#firewall-configuration)
 - [Host DNS resolver configuration](#host-dns-resolver-configuration)
@@ -80,7 +81,8 @@ Browser ──HTTP :8080──► web console (Flask + gunicorn)
                               │  samba-tool for DNS, GPO, backup and directory helpers
                               ▼
                         Samba AD DC process (samba --foreground)
-                        ├─ LDAP/LDAPS, Kerberos KDC/kpasswd, SMB, DRSUAPI
+                        ├─ LDAP 389/636, Kerberos 88/464, SMB 445, RPC 135,
+                        │  Global Catalog 3268/3269
                         ├─ Internal DNS (UDP/TCP 53)
                         └─ Data: /var/lib/samba, /etc/samba, /var/log/samba,
                                  /srv/samba/shares, /var/backups/samba-ad,
@@ -124,10 +126,11 @@ Fedora container with Podman, see
   in the `security.*` extended-attribute namespace, which requires this
   capability. Provisioning fails without it.
 - About 1 GB RAM available to Docker and about 1 GB disk for the image and data
-- Host ports (defaults): `8080` web, `1389` LDAP, `1636` LDAPS, `1445` SMB,
-  `15353/udp+tcp` DNS, `1088/udp+tcp` Kerberos. These non-default host ports
-  avoid collisions with services already using 53/445/5353 on Docker Desktop
-  for Windows.
+- Free host ports (defaults): `8080` web console (TCP), `1389` LDAP (TCP),
+  `1636` LDAPS (TCP), `1445` SMB (TCP), `15353` DNS (TCP and UDP), `1088`
+  Kerberos (TCP and UDP). These non-default host ports avoid collisions with
+  services already using 53/445 on Docker Desktop for Windows. Change them in
+  `.env` if they are in use. See [Ports](#ports) for the full port table.
 
 ### Start
 
@@ -181,6 +184,10 @@ docker compose up -d --build                       # rebuild after a project upd
 
 - Web console: `http://localhost:8080`. Data: Docker volumes (see
   [Data locations](#data-locations)).
+- Host ports to use on this machine: `localhost:8080` (web console),
+  `localhost:1389` (LDAP), `localhost:1636` (LDAPS), `localhost:1445` (SMB),
+  `localhost:15353` (DNS) and `localhost:1088` (Kerberos). Change them in
+  `.env`. See [Ports](#ports).
 - The container runs Samba AD DC, the web console and the backup scheduler.
   Use the console or `docker exec -it samba-ad bash` for `samba-tool` commands.
 - Other containers on the Docker network `samba-ad-net` can join the domain.
@@ -211,8 +218,10 @@ the base image changes: `scripts/install-deps.sh` installs Fedora packages with
   extended attributes for sysvol NT ACLs, and the AD data paths are system
   paths.
 - About 1 GB RAM available and about 1 GB disk for the image and data.
-- Free host ports (defaults): `8080` web, `1389` LDAP, `1636` LDAPS, `1445`
-  SMB, `15353/udp+tcp` DNS, `1088/udp+tcp` Kerberos.
+- Free host ports (defaults): `8080` web console (TCP), `1389` LDAP (TCP),
+  `1636` LDAPS (TCP), `1445` SMB (TCP), `15353` DNS (TCP and UDP), `1088`
+  Kerberos (TCP and UDP). Change them in `.env` if they are in use. See
+  [Ports](#ports) for the full port table.
 
 ### Start
 
@@ -269,6 +278,10 @@ sudo podman-compose up -d --build                 # rebuild after a project upda
 
 - Web console: `http://localhost:8080`. Data: Podman named volumes (see
   [Data locations](#data-locations)). List them with `sudo podman volume ls`.
+- Host ports to use on this machine: `localhost:8080` (web console),
+  `localhost:1389` (LDAP), `localhost:1636` (LDAPS), `localhost:1445` (SMB),
+  `localhost:15353` (DNS) and `localhost:1088` (Kerberos). Change them in
+  `.env`. See [Ports](#ports).
 - Podman publishes the ports with its own firewall rules (netavark), not with
   firewalld. This is the same behavior as Docker; see
   [Firewall configuration](#firewall-configuration).
@@ -306,7 +319,9 @@ Fedora 44 (Samba 4.24).
      `/etc/NetworkManager/conf.d/90-samba-ad.conf` (`dns=none`) so
      NetworkManager does not rewrite `/etc/resolv.conf`.
    - Checks that TCP ports 53, 88, 389, 445, 636 and `WEB_PORT` (8080) are free,
-     and that UDP ports 53, 88 and 464 are free.
+     and that UDP ports 53, 88 and 464 are free. The DC also uses TCP 135,
+     137-139, 464, 3268, 3269 and UDP 389, 137-138; keep these free too (see
+     [Ports](#ports)).
 4. Runs `scripts/provision.sh`. On first run this:
    - sets the host name to `DC_HOSTNAME` and adds `<IP> <DC_HOSTNAME>.<DOMAIN> <DC_HOSTNAME>` to `/etc/hosts` (backup: `/etc/hosts.samba-ad.bak`),
    - writes `/etc/resolv.conf` with `nameserver 127.0.0.1` (backup: `/etc/resolv.conf.samba-ad.bak`),
@@ -374,6 +389,11 @@ sudo bash scripts/uninstall.sh --purge            # remove the service and all d
 ```
 
 - Web console: `http://<host-ip>:8080/` (or `http://127.0.0.1:8080/` on the host).
+- Ports to use on the host and for clients: 53 (DNS, TCP and UDP), 88
+  (Kerberos, TCP and UDP), 135 (RPC), 137-138 (NetBIOS, UDP), 139 (NetBIOS,
+  TCP), 389 (LDAP, TCP and UDP), 445 (SMB), 464 (Kerberos password change, TCP
+  and UDP), 636 (LDAPS), 3268 and 3269 (Global Catalog) and 8080 (web
+  console). The host has no port mapping. See [Ports](#ports).
 - Logs: `/var/log/samba/samba-process.log`, `/var/log/web.log`,
   `/var/log/samba-ad-backup-scheduler.log`.
 - A direct install uses the host's real IP address in AD DNS. Clients on your
@@ -507,8 +527,9 @@ The controller registers its container IP (`DC_IP`, default `172.30.0.2`).
   Samba's DNS on port 53 inside the container. The DC container replaces its
   own `/etc/resolv.conf` with Samba; give client containers `--dns 172.30.0.2`.
 - **From the host through published ports**: the web console
-  (`localhost:8080`), LDAP (`localhost:1389`), SMB (`localhost:1445`) and DNS
-  (`localhost:15353`) are reachable for testing. A full domain join from
+  (`localhost:8080`), LDAP (`localhost:1389`), LDAPS (`localhost:1636`), SMB
+  (`localhost:1445`), DNS (`localhost:15353`) and Kerberos (`localhost:1088`)
+  are reachable for testing. A full domain join from
   outside is not possible through port mapping, because SRV records point to
   `dc1.example.internal` -> `172.30.0.2`, which is private to the container host.
   DNS tests from the host: `dig @127.0.0.1 -p 15353 dc1.example.internal` or
@@ -516,7 +537,8 @@ The controller registers its container IP (`DC_IP`, default `172.30.0.2`).
 - **For domain-joining clients**: run the stack on a Linux Docker or Podman
   host and give the container an address that clients can reach:
   - a `macvlan` network with an address from your LAN, or
-  - host networking (then the container uses the host's IP and ports 53/88/389/445), or
+  - host networking (then the container uses the host's IP and the DC ports in
+    [Ports](#ports)), or
   - a routed bridge subnet that your clients can reach.
 
   Set `DC_IP` (or the compose network) to that address before the first start,
@@ -545,8 +567,8 @@ Many Linux hosts cannot reach a macvlan container from the host itself; use
 another machine to test. Macvlan is not available on Docker Desktop. The same
 network settings work with Podman (run the commands with `sudo podman`).
 
-Host networking is simpler when the Docker or Podman host can give up ports 53,
-88, 389, 445 and 636: set `network_mode: host`, remove `ports:`, `networks:` and
+Host networking is simpler when the Docker or Podman host can give up the DC
+ports in [Ports](#ports): set `network_mode: host`, remove `ports:`, `networks:` and
 `DC_IP`, and use the host IP as the DC address. The host then needs the DNS
 resolver setup below.
 
@@ -555,17 +577,51 @@ clients on `samba-ad-net` for testing. For real Windows workstations joining the
 domain, use the direct install on a Linux host or move the stack to a Linux
 Docker host with one of the network options above.
 
+## Ports
+
+These are the ports that the domain controller listens on, and the host ports
+that Docker and Podman publish by default.
+
+| Service | DC port (direct install, and inside the container) | Protocol | Published host port (Docker and Podman) | `.env` variable |
+| --- | --- | --- | --- | --- |
+| Web console (HTTP) | 8080 (direct install: `WEB_PORT`) | TCP | 8080 | `WEB_PORT` |
+| DNS | 53 | TCP + UDP | 15353 | `DNS_PORT` |
+| Kerberos KDC | 88 | TCP + UDP | 1088 | `KERBEROS_PORT` |
+| Kerberos password change (kpasswd) | 464 | TCP + UDP | not published | - |
+| LDAP | 389 | TCP + UDP | 1389 | `LDAP_PORT` |
+| LDAPS | 636 | TCP | 1636 | `LDAPS_PORT` |
+| SMB | 445 | TCP | 1445 | `SMB_PORT` |
+| RPC endpoint mapper | 135 | TCP | not published | - |
+| NetBIOS | 137, 138 (UDP) and 139 (TCP) | UDP + TCP | not published | - |
+| Global Catalog | 3268, 3269 | TCP | not published | - |
+
+- A direct install uses the DC ports on the host. There is no port mapping.
+- A container maps the published host port to the DC port inside the container.
+  The host port numbers are the defaults in `docker-compose.yml` and `.env`.
+  Change them in `.env` if they are in use.
+- Only the web console, DNS, Kerberos, LDAP, LDAPS and SMB are published. Port
+  mapping does not let an outside client join the domain (see
+  [Networking and DNS](#networking-and-dns)).
+- From the host, test through the published ports: `http://localhost:8080`
+  (web console), `localhost:1389` (LDAP), `localhost:1636` (LDAPS),
+  `localhost:1445` (SMB), `localhost:15353` (DNS) and `localhost:1088`
+  (Kerberos).
+
 ## Firewall configuration
 
 The DC needs these ports for domain clients. Open only the ports you use.
+These are the DC ports: a direct install uses them on the host; Docker and
+Podman publish the host ports in [Ports](#ports) and add their own firewall
+rules.
 
 | Port | Protocol | Service | Needed for |
 | --- | --- | --- | --- |
 | 53 | TCP + UDP | DNS | All clients and the DC host. Clients must query the DC here |
 | 88 | TCP + UDP | Kerberos | Domain logon, domain join |
 | 135 | TCP | RPC endpoint mapper | Windows clients, RSAT tools |
-| 137-139 | TCP + UDP | NetBIOS | Network browsing and older clients (optional on a modern domain) |
-| 389 | TCP + UDP | LDAP | Web console, LDAP clients |
+| 137, 138 | UDP | NetBIOS name and datagram | Network browsing and older clients (optional on a modern domain) |
+| 139 | TCP | NetBIOS session | Older clients (optional on a modern domain) |
+| 389 | TCP + UDP | LDAP | Web console, LDAP clients (UDP is CLDAP) |
 | 445 | TCP | SMB | Group Policy, domain join, file shares |
 | 464 | TCP + UDP | Kerberos password change | Client password changes |
 | 636 | TCP | LDAPS | Encrypted LDAP (optional) |
@@ -628,9 +684,10 @@ On a Linux Docker or Podman host:
   rules do not filter these ports. To keep a published port on localhost only,
   bind it in `docker-compose.yml`, for example
   `"127.0.0.1:${WEB_PORT:-8080}:8080"`.
-- Default published ports for testing and the host: 8080 web console, 1389
-  LDAP, 1636 LDAPS, 1445 SMB, 15353 DNS (UDP+TCP), 1088 Kerberos. These do not
-  let an outside client join the domain, because the domain records point to
+- Default published ports for testing and the host: 8080 web console (TCP),
+  1389 LDAP (TCP), 1636 LDAPS (TCP), 1445 SMB (TCP), 15353 DNS (TCP+UDP),
+  1088 Kerberos (TCP+UDP). See [Ports](#ports). These do not let an outside
+  client join the domain, because the domain records point to
   the container IP.
 - For domain-joining clients, use macvlan or host networking (see
   [Networking and DNS](#networking-and-dns)). With host networking, open the
