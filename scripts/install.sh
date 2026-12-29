@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Direct install on a Debian or Ubuntu host (dedicated domain controller).
+# Direct install on a Debian, Ubuntu or Fedora host (dedicated domain controller).
 #
 # Steps: create/load .env, install packages, provision the domain, install a
 # systemd service that runs supervisord (Samba + web console + backups).
-# Uses the same scripts as the Docker image: install-deps.sh,
+# Uses the same scripts as the container image: install-deps.sh,
 # provision.sh, run-samba.sh, run-web.sh, backup-daily.sh.
 set -Eeuo pipefail
 
@@ -13,10 +13,11 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib.sh"
 
 [[ $EUID -eq 0 ]] || die "Run as root: sudo bash scripts/install.sh"
-command -v apt-get >/dev/null 2>&1 ||
-    die "Direct install supports Debian and Ubuntu hosts (apt-get). Use 'docker compose up -d --build' for the container."
+if ! command -v apt-get >/dev/null 2>&1 && ! command -v dnf >/dev/null 2>&1; then
+    die "Direct install supports Debian/Ubuntu (apt-get) and Fedora (dnf) hosts. For other systems use the container image (Docker or Podman)."
+fi
 if is_container; then
-    log "Note: this looks like a container. For Docker, use 'docker compose up -d --build' instead. Continuing with the direct install."
+    log "Note: this looks like a container. For Docker, use 'docker compose up -d --build'; for Podman, use 'podman-compose up -d --build'. Continuing with the direct install."
 fi
 
 UNIT_NAME="samba-ad.service"
@@ -83,8 +84,10 @@ if [[ "$ALREADY_RUNNING" == false ]]; then
     if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
         # The distribution Samba units would hold the AD ports. This project
         # runs Samba and the web console under its own samba-ad service.
-        for unit in smbd nmbd winbind samba-ad-dc; do
-            if systemctl list-unit-files "$unit.service" >/dev/null 2>&1; then
+        # Unit names differ: Debian uses smbd/nmbd/samba-ad-dc, Fedora uses
+        # smb/nmb/samba/samba-bgqd.
+        for unit in smbd nmbd winbind samba-ad-dc smb nmb samba samba-bgqd; do
+            if systemctl list-unit-files --no-legend "$unit.service" 2>/dev/null | grep -q .; then
                 systemctl disable --now "$unit.service" >/dev/null 2>&1 || true
             fi
         done
@@ -93,12 +96,33 @@ if [[ "$ALREADY_RUNNING" == false ]]; then
         if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
             log "Stopping systemd-resolved: Samba AD DNS needs port 53 and /etc/resolv.conf."
             systemctl disable --now systemd-resolved >/dev/null 2>&1 || true
+            if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+                # It could not be stopped (dependencies). Keep it running but
+                # release port 53.
+                mkdir -p /etc/systemd/resolved.conf.d
+                printf '[Resolve]\nDNSStubListener=no\n' > /etc/systemd/resolved.conf.d/90-samba-ad.conf
+                systemctl restart systemd-resolved >/dev/null 2>&1 || true
+                log "systemd-resolved stayed active. Disabled its stub listener on port 53 (DNSStubListener=no)."
+            fi
+        fi
+        # NetworkManager is the default network manager on Fedora Server and
+        # rewrites /etc/resolv.conf on network changes. Stop it from doing so.
+        if [[ -d /etc/NetworkManager ]]; then
+            mkdir -p /etc/NetworkManager/conf.d
+            printf '[main]\ndns=none\n' > /etc/NetworkManager/conf.d/90-samba-ad.conf
+            log "Configured NetworkManager (dns=none) so it does not rewrite /etc/resolv.conf."
+            systemctl reload NetworkManager >/dev/null 2>&1 || systemctl restart NetworkManager >/dev/null 2>&1 || true
         fi
     fi
     # Fail early on port conflicts from other programs.
     for port in 53 88 389 445 636 "$WEB_PORT"; do
         if command -v ss >/dev/null 2>&1 && ss -H -ltn "sport = :$port" 2>/dev/null | grep -q .; then
             die "TCP port $port is already in use. Stop the program that uses it, or set WEB_PORT in .env for the web console, then run again."
+        fi
+    done
+    for port in 53 88 464; do
+        if command -v ss >/dev/null 2>&1 && ss -H -lun "sport = :$port" 2>/dev/null | grep -q .; then
+            die "UDP port $port is already in use. Stop the program that uses it, then run again."
         fi
     done
 fi
@@ -145,12 +169,15 @@ EOF
         systemctl start "$UNIT_NAME"
     fi
 else
-    log "systemd is not available. Starting supervisord directly."
     if supervisorctl -c "$PROJECT_DIR/supervisord.conf" status >/dev/null 2>&1; then
+        log "systemd is not available. Restarting supervisord..."
         supervisorctl -c "$PROJECT_DIR/supervisord.conf" restart all >/dev/null
     else
-        env SAMBA_AD_ENV="$RUNTIME_ENV_FILE" SAMBA_AD_PROJECT="$PROJECT_DIR" \
-            "$SUPERVISORD" -c "$PROJECT_DIR/supervisord.conf"
+        log "systemd is not available. Starting supervisord in the background..."
+        nohup env SAMBA_AD_ENV="$RUNTIME_ENV_FILE" SAMBA_AD_PROJECT="$PROJECT_DIR" \
+            "$SUPERVISORD" -c "$PROJECT_DIR/supervisord.conf" \
+            >/var/log/supervisord.log 2>&1 &
+        sleep 1
     fi
 fi
 
@@ -186,6 +213,9 @@ else
 fi
 if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
     log "Manage:      systemctl status|restart|stop samba-ad"
+fi
+if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    log "Firewall:    firewalld is active. Open the AD ports before clients connect (see HOW-TO-USE.md, Firewall configuration)."
 fi
 log "Logs:        /var/log/samba/samba-process.log, /var/log/web.log, /var/log/samba-ad-backup-scheduler.log"
 log "Uninstall:   sudo bash $PROJECT_DIR/scripts/uninstall.sh   (keeps domain data)"

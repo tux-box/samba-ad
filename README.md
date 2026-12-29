@@ -1,20 +1,24 @@
-# Samba AD DC with Web Console (Docker or direct install)
+# Samba AD DC with Web Console (Docker, Podman or direct install)
 
 A complete Active Directory domain controller built on Samba 4, with a web
 console to manage the whole domain. The domain is provisioned automatically on
-first start. The project runs in two ways from the same code and the same
+first start. The project runs in three ways from the same code and the same
 scripts:
 
-1. **Docker container**: `docker compose up -d --build`
-2. **Direct install** on a Debian or Ubuntu host: `sudo bash scripts/install.sh`
+1. **Docker container** (Debian 12 image): `docker compose up -d --build`
+2. **Podman container on Fedora** (Fedora image): set `BASE_IMAGE=fedora:44` in
+   `.env`, then `sudo podman-compose up -d --build`
+3. **Direct install** on a Debian, Ubuntu or Fedora host:
+   `sudo bash scripts/install.sh`
 
-Both paths install the same packages, run the same provisioning script and
-start the same services (Samba AD DC, web console, backup scheduler) with the
-same data paths. Only how the services are supervised differs: the container
-uses `scripts/docker-entrypoint.sh` and runs `supervisord` as PID 1; a direct
-install runs the same `supervisord` under a systemd service named `samba-ad`.
+All paths install the same packages for their distribution, run the same
+provisioning script and start the same services (Samba AD DC, web console,
+backup scheduler) with the same data paths. Only how the services are
+supervised differs: a container uses `scripts/docker-entrypoint.sh` and runs
+`supervisord` as PID 1; a direct install runs the same `supervisord` under a
+systemd service named `samba-ad`.
 
-- Domain controller: Samba 4.17, AD domain services, Kerberos KDC, LDAP, SMB, DNS (internal DNS backend)
+- Domain controller: Samba 4 (4.17 on Debian 12, 4.24 on Fedora 44), AD domain services, Kerberos KDC, LDAP, SMB, DNS (internal DNS backend)
 - Web console: Flask + gunicorn backend, single-page UI, domain-admin sign-in
 - Data: domain database, `smb.conf`, sysvol, shares, backups in fixed system paths
 - Backups: automatic online domain backups (default: every 24 hours, last 7 kept)
@@ -25,7 +29,8 @@ console reference.
 Where to start:
 
 - [Option A: Docker container](#option-a-docker-container)
-- [Option B: Direct install (Debian or Ubuntu host)](#option-b-direct-install-debian-or-ubuntu-host)
+- [Option B: Podman container on Fedora](#option-b-podman-container-on-fedora)
+- [Option C: Direct install (Debian, Ubuntu or Fedora host)](#option-c-direct-install-debian-ubuntu-or-fedora-host)
 - [Networking and DNS](#networking-and-dns)
 - [Firewall configuration](#firewall-configuration)
 - [Host DNS resolver configuration](#host-dns-resolver-configuration)
@@ -48,19 +53,23 @@ Where to start:
 ## First verification run
 
 Verified on the supplied Docker host (Docker Desktop on Windows, Linux
-containers) and on this project's image:
+containers) and on this project's images:
 
-- Docker: `docker compose up -d --build` provisions the domain and reports **healthy**. Supervisord runs `samba`, `web` and `backup`; the scheduler creates a backup at start.
+- Docker (Debian 12, Samba 4.17): `docker compose up -d --build` provisions the domain and reports **healthy**. Supervisord runs `samba`, `web` and `backup`; the scheduler creates a backup at start.
+- Fedora container (Fedora 44, Samba 4.24.10, Python 3.14): built with `--build-arg BASE_IMAGE=fedora:44`; provisioned the domain, reported **healthy**, passed the same API smoke test (93 passed, 0 failed), resolved A, SRV and external names, created a backup, and accepted `kinit` and domain SMB logins.
+- Podman path: built the Fedora image with `podman-compose up -d --build` (Podman 5.8.11, podman-compose 1.6.0, rootful, inside a privileged Fedora 44 test container); assigned the fixed address `172.30.0.2`, reported healthy, generated and accepted the Administrator password, created a backup.
 - API smoke test covering every console area: **all checks passed, 0 failed** (create/update/delete flows, error cases, auth, nested DNS names such as SRV records).
 - Web UI loaded in a browser: sign-in, dashboard, all ten pages and a user detail dialog render without console errors.
 - Client container on the domain network: DNS SRV/A lookups and forwarding, `kinit`, SMB share listing with domain credentials, **domain join succeeded**, `net ads testjoin` reports `Join is OK`.
 - Online backup created and restored with `samba-tool domain backup restore` into a separate target directory.
-- Direct install script tested in a disposable Debian 12 container without systemd: packages installed, domain provisioned, random Administrator password generated and stored, web console login worked, Samba/web/backup ran under supervisord, backup created, re-run of the script was idempotent, `scripts/uninstall.sh` (keep data) and `--purge` worked.
+- Direct install script tested in a disposable Debian 12 container and a disposable Fedora 44 container without systemd: packages installed with `apt-get` / `dnf`, domain provisioned, random Administrator password generated and stored, web console login worked, Samba/web/backup ran under supervisord, backup created, re-run of the script was idempotent, `scripts/uninstall.sh` (keep data) and `--purge` worked.
 - Docker first start with an empty `ADMIN_PASSWORD`: random password generated, printed in the container log, saved in the container, and accepted by the web console login.
 
 Not verified: the systemd unit written by `scripts/install.sh` on a real
-systemd host (the test environment had no systemd; the script ran its direct
-`supervisord` path), in-place restore into live data, Windows client domain
+systemd host (Debian or Fedora; the test environment had no systemd), a
+Fedora host with SELinux enforcing, Podman on a native Fedora host (it was
+tested in a privileged Fedora 44 container with rootful Podman), Fedora
+releases other than 44, in-place restore into live data, Windows client domain
 join, and GPO policy content editing (not part of this console).
 
 ## Architecture
@@ -92,17 +101,21 @@ supervisord (container PID 1, or systemd service samba-ad on a direct install)
 | Script | Purpose |
 | --- | --- |
 | `scripts/lib.sh` | Shared helpers: project paths, `.env` loading, logging, IP detection, password generation |
-| `scripts/install-deps.sh` | Installs Samba AD DC, tools and the Python virtual environment (`/opt/venv`). Used by `Dockerfile` and `scripts/install.sh` |
+| `scripts/install-deps.sh` | Installs Samba AD DC, tools and the Python virtual environment (`/opt/venv`). Uses `apt-get` on Debian/Ubuntu and `dnf` on Fedora. Used by `Dockerfile` and `scripts/install.sh` |
 | `scripts/provision.sh` | Prepares host name, `/etc/hosts` and DNS resolver; provisions the domain on first run; patches `smb.conf`; installs `krb5.conf`; creates the `svc-web` service account and web secret. Used by `scripts/docker-entrypoint.sh` and `scripts/install.sh` |
 | `scripts/run-samba.sh` | Runs Samba in the foreground. Started by supervisord |
 | `scripts/run-web.sh` | Runs gunicorn for the web console. Started by supervisord |
-| `scripts/backup-daily.sh` | Scheduled online backup loop. Started by supervisord; stops cleanly when `BACKUP_ENABLED` is not `true` |
+| `scripts/backup-daily.sh` | Scheduled online backup loop. Started by supervisord; retries the first backup during startup; stops cleanly when `BACKUP_ENABLED` is not `true` |
 | `scripts/patch-smb-conf.py` | Updates keys in the `[global]` section of `smb.conf` |
-| `scripts/docker-entrypoint.sh` | Docker only: runs `provision.sh`, then `supervisord` |
-| `scripts/install.sh` | Direct install on a Debian/Ubuntu host: configuration, dependencies, provisioning, systemd service `samba-ad`, start and summary |
+| `scripts/docker-entrypoint.sh` | Container only (Docker and Podman): runs `provision.sh`, then `supervisord` |
+| `scripts/install.sh` | Direct install on a Debian/Ubuntu/Fedora host: configuration, dependencies, provisioning, systemd service `samba-ad`, start and summary |
 | `scripts/uninstall.sh` | Removes the direct install (systemd service and supervisord). `--purge` also deletes domain data |
 
 ## Option A: Docker container
+
+This option builds the Debian 12 container and runs it with Docker. For the
+Fedora container with Podman, see
+[Option B](#option-b-podman-container-on-fedora).
 
 ### Requirements
 
@@ -177,10 +190,100 @@ docker compose up -d --build                       # rebuild after a project upd
   enough. See [Networking and DNS](#networking-and-dns) and
   [Firewall configuration](#firewall-configuration).
 
-## Option B: Direct install (Debian or Ubuntu host)
+## Option B: Podman container on Fedora
 
-Use a dedicated Debian 12 or Ubuntu 22.04+ host or virtual machine with root
-access. Do not use a workstation where other services need the same ports.
+Use this option to run the Fedora container with Podman on Fedora. It uses the
+same `Dockerfile`, `docker-compose.yml` and scripts as the Docker option. Only
+the base image changes: `scripts/install-deps.sh` installs Fedora packages with
+`dnf` (`samba-dc` 4.24 on Fedora 44) and the web console uses Fedora's Python.
+
+### Requirements
+
+- Fedora Server (or Fedora Workstation) with Podman and `podman-compose`:
+
+  ```sh
+  sudo dnf install podman podman-compose
+  ```
+
+  Tested with Fedora 44, rootful Podman 5.8 and podman-compose 1.6.
+- Run Podman as root (`sudo podman ...`, `sudo podman-compose ...`). Rootless
+  Podman is not supported: Samba needs `CAP_SYS_ADMIN` to write `security.*`
+  extended attributes for sysvol NT ACLs, and the AD data paths are system
+  paths.
+- About 1 GB RAM available and about 1 GB disk for the image and data.
+- Free host ports (defaults): `8080` web, `1389` LDAP, `1636` LDAPS, `1445`
+  SMB, `15353/udp+tcp` DNS, `1088/udp+tcp` Kerberos.
+
+### Start
+
+```sh
+# 1. Create your configuration
+cp .env.example .env
+
+# 2. Edit .env: set BASE_IMAGE=fedora:44 (a supported Fedora release),
+#    DOMAIN, REALM, NETBIOS and, if you want, ADMIN_PASSWORD.
+
+# 3. Build the Fedora image and start
+sudo podman-compose up -d --build
+
+# 4. Check state and logs
+sudo podman ps
+sudo podman logs -f samba-ad
+```
+
+`podman-compose` reads `BASE_IMAGE` from `.env` and passes it to the image build
+(`ARG BASE_IMAGE` in `Dockerfile`). The default `debian:12-slim` is used when
+`BASE_IMAGE` is not set. If `podman-compose` does not find the file in the
+project folder, add `-f docker-compose.yml`.
+
+Open `http://localhost:8080` and sign in as `Administrator`.
+
+- If `ADMIN_PASSWORD` is set in `.env`, use that value.
+- If it is empty, the first start generates a random password:
+
+  ```sh
+  sudo podman logs samba-ad | grep -i "Administrator password"
+  ```
+
+  It is also saved at `/var/lib/samba-web/initial-admin-password.txt` in the
+  container (Podman volume `samba-ad_web-data`).
+
+`sudo podman ps` shows `Up ... (healthy)` after about 60-120 seconds (the
+healthcheck has a 90 second start period).
+
+### Use the container
+
+```sh
+sudo podman ps                                    # state and health
+sudo podman logs -f samba-ad                      # logs
+sudo podman logs samba-ad | grep -i "Administrator password"
+sudo podman exec samba-ad supervisorctl -c /opt/samba-ad/supervisord.conf status
+sudo podman exec -it samba-ad bash                # shell inside the container
+sudo podman-compose restart samba-ad              # restart all services (data kept)
+sudo podman-compose stop                          # stop, keep data
+sudo podman-compose up -d                         # start again
+sudo podman-compose down                          # remove container, keep volumes
+sudo podman-compose down -v                       # remove container and delete all domain data
+sudo podman-compose up -d --build                 # rebuild after a project update
+```
+
+- Web console: `http://localhost:8080`. Data: Podman named volumes (see
+  [Data locations](#data-locations)). List them with `sudo podman volume ls`.
+- Podman publishes the ports with its own firewall rules (netavark), not with
+  firewalld. This is the same behavior as Docker; see
+  [Firewall configuration](#firewall-configuration).
+- Other containers on the Podman network `samba-ad-net` can join the domain
+  when they use `--dns 172.30.0.2` (see
+  [Networking and DNS](#networking-and-dns)).
+- For clients on other machines, use macvlan or host networking, and open the
+  firewall ports. See [Networking and DNS](#networking-and-dns).
+
+## Option C: Direct install (Debian, Ubuntu or Fedora host)
+
+Use a dedicated Debian 12, Ubuntu 22.04+ or Fedora Server host or virtual
+machine with root access. Do not use a workstation where other services need
+the same ports. The direct install was tested with Debian 12 (Samba 4.17) and
+Fedora 44 (Samba 4.24).
 
 ### What the installer does
 
@@ -190,13 +293,20 @@ access. Do not use a workstation where other services need the same ports.
    random `ADMIN_PASSWORD` if it is empty. Copies the configuration to
    `/etc/samba-ad/samba-ad.env` (mode 600, root only).
 2. Runs `scripts/install-deps.sh`: installs Samba, tools and the Python virtual
-   environment from the distribution packages (`apt-get`).
+   environment from the distribution packages (`apt-get` on Debian/Ubuntu,
+   `dnf` on Fedora).
 3. Prepares the host for a domain controller:
    - Stops and disables the distribution Samba units (`smbd`, `nmbd`, `winbind`,
-     `samba-ad-dc`) and `systemd-resolved`, because the project runs Samba
-     itself and Samba's DNS needs port 53. This is skipped when the
-     `samba-ad` service is already running.
-   - Checks that TCP ports 53, 88, 389, 445, 636 and `WEB_PORT` (8080) are free.
+     `samba-ad-dc` on Debian/Ubuntu; `smb`, `nmb`, `samba`, `samba-bgqd` on
+     Fedora) and `systemd-resolved`, because the project runs Samba itself and
+     Samba's DNS needs port 53. If `systemd-resolved` cannot be stopped, its
+     stub listener on port 53 is disabled (`DNSStubListener=no`). This is
+     skipped when the `samba-ad` service is already running.
+   - On hosts with NetworkManager (Fedora Server), writes
+     `/etc/NetworkManager/conf.d/90-samba-ad.conf` (`dns=none`) so
+     NetworkManager does not rewrite `/etc/resolv.conf`.
+   - Checks that TCP ports 53, 88, 389, 445, 636 and `WEB_PORT` (8080) are free,
+     and that UDP ports 53, 88 and 464 are free.
 4. Runs `scripts/provision.sh`. On first run this:
    - sets the host name to `DC_HOSTNAME` and adds `<IP> <DC_HOSTNAME>.<DOMAIN> <DC_HOSTNAME>` to `/etc/hosts` (backup: `/etc/hosts.samba-ad.bak`),
    - writes `/etc/resolv.conf` with `nameserver 127.0.0.1` (backup: `/etc/resolv.conf.samba-ad.bak`),
@@ -207,9 +317,10 @@ access. Do not use a workstation where other services need the same ports.
    `supervisord -n -c <project>/supervisord.conf` with
    `SAMBA_AD_ENV=/etc/samba-ad/samba-ad.env`. The unit is enabled and started
    (or restarted on a re-run). Without systemd the script starts `supervisord`
-   directly.
+   in the background and continues.
 6. Waits for the web console and the DC, then prints the URL, the
-   Administrator password and the log paths.
+   Administrator password, the log paths and, when firewalld is active, a
+   reminder to open the AD ports.
 
 ### Commands
 
@@ -280,27 +391,29 @@ files are kept as `*.samba-ad.bak`. Use a dedicated host or VM.
 
 | Variable | Default | Description |
 | --- | --- | --- |
+| `BASE_IMAGE` | `debian:12-slim` | Container only: base image for `Dockerfile`. Set a Fedora release, for example `fedora:44`, for the Fedora container with Podman |
 | `DOMAIN` | `example.internal` | DNS domain name |
 | `REALM` | `EXAMPLE.INTERNAL` | Kerberos realm; must equal `DOMAIN` in uppercase |
 | `NETBIOS` | `EXAMPLE` | NetBIOS (workgroup) domain name, 1-15 characters |
 | `DC_HOSTNAME` | `dc1` | Short host name; FQDN becomes `<DC_HOSTNAME>.<DOMAIN>` |
 | `ADMIN_PASSWORD` | (empty) | Administrator password, used only when the domain is first provisioned. Leave empty to generate a random one |
-| `DC_IP` | `172.30.0.2` | Docker only: fixed container address on the private `samba-ad-net` network. Keep it stable after provisioning |
+| `DC_IP` | `172.30.0.2` | Docker and Podman only: fixed container address on the private `samba-ad-net` network. Keep it stable after provisioning |
 | `DNS_FORWARDER` | `1.1.1.1` | Upstream DNS server(s) for names outside the domain |
 | `WEB_BIND` | `0.0.0.0` | Listen address of the web console (direct install). Docker uses `0.0.0.0` inside the container |
 | `WEB_PORT` | `8080` | Web console port. Docker: published host port; direct install: listen port |
-| `LDAP_PORT` / `LDAPS_PORT` | `1389` / `1636` | Docker only: host ports for LDAP / LDAPS |
-| `SMB_PORT` | `1445` | Docker only: host port for SMB (445 is usually taken on Windows) |
-| `DNS_PORT` | `15353` | Docker only: host port for DNS (UDP and TCP) |
-| `KERBEROS_PORT` | `1088` | Docker only: host port for Kerberos (UDP and TCP) |
+| `LDAP_PORT` / `LDAPS_PORT` | `1389` / `1636` | Docker and Podman only: host ports for LDAP / LDAPS |
+| `SMB_PORT` | `1445` | Docker and Podman only: host port for SMB (445 is usually taken on Windows) |
+| `DNS_PORT` | `15353` | Docker and Podman only: host port for DNS (UDP and TCP) |
+| `KERBEROS_PORT` | `1088` | Docker and Podman only: host port for Kerberos (UDP and TCP) |
 | `TZ` | `UTC` | Time zone for the services |
 | `BACKUP_ENABLED` | `true` | Run the scheduled online backup loop |
 | `BACKUP_INTERVAL_HOURS` | `24` | Hours between automatic backups |
 | `BACKUP_KEEP` | `7` | Number of backups to keep |
 
-- **Docker** reads `.env` for Compose variable substitution and passes the
-  values into the container as environment variables. The file is not copied
-  into the image.
+- **Docker and Podman** read `.env` for Compose variable substitution and pass
+  the values into the container as environment variables. The file is not
+  copied into the image. For the Fedora container with Podman, set
+  `BASE_IMAGE=fedora:44`.
 - **Direct install** uses `.env` in the project directory as the source and
   copies it to `/etc/samba-ad/samba-ad.env` on every install run. The systemd
   service and all scripts load that file.
@@ -325,7 +438,7 @@ The scripts use the same fixed paths in both modes:
 | `/var/lib/samba-web` | Web session secret, service account credentials, generated initial password (`600`, root only) |
 | `/etc/samba-ad/samba-ad.env` | Direct install runtime configuration (`600`, root only) |
 
-In Docker these paths are Docker volumes:
+In Docker and Podman these paths are named volumes:
 
 | Volume | Mount |
 | --- | --- |
@@ -336,9 +449,12 @@ In Docker these paths are Docker volumes:
 | `samba-backups` | `/var/backups/samba-ad` |
 | `web-data` | `/var/lib/samba-web` |
 
-`docker compose down` keeps the volumes. `docker compose down -v` deletes the
-domain and all data. On a host, `scripts/uninstall.sh --purge` deletes the
-same data paths (except `/etc/samba`, which is left in place).
+Podman adds the project name as a prefix, for example `samba-ad_samba-data`
+(list them with `sudo podman volume ls`). `docker compose down` and
+`sudo podman-compose down` keep the volumes. `docker compose down -v` and
+`sudo podman-compose down -v` delete the domain and all data. On a host,
+`scripts/uninstall.sh --purge` deletes the same data paths (except `/etc/samba`,
+which is left in place).
 
 ## First start, service account and provisioning
 
@@ -379,22 +495,26 @@ domain controller. DNS records publish the host IP automatically.
 See [Firewall configuration](#firewall-configuration) and
 [Host DNS resolver configuration](#host-dns-resolver-configuration).
 
-### Docker
+### Container (Docker and Podman)
 
 The controller registers its container IP (`DC_IP`, default `172.30.0.2`).
 
-- **Inside the Docker network (`samba-ad-net`)**: this works out of the box.
+- **Inside the container network (`samba-ad-net`)**: this works out of the box.
   Run client containers on `samba-ad-net` with `--dns 172.30.0.2`. Domain join,
   Kerberos, LDAP, SMB and DNS were verified this way.
-- **From the Docker host through published ports**: the web console
+- **Podman DNS**: Podman's DNS for container names (aardvark-dns) runs on the
+  network gateway, outside the DC container, and does not conflict with
+  Samba's DNS on port 53 inside the container. The DC container replaces its
+  own `/etc/resolv.conf` with Samba; give client containers `--dns 172.30.0.2`.
+- **From the host through published ports**: the web console
   (`localhost:8080`), LDAP (`localhost:1389`), SMB (`localhost:1445`) and DNS
   (`localhost:15353`) are reachable for testing. A full domain join from
   outside is not possible through port mapping, because SRV records point to
-  `dc1.example.internal` -> `172.30.0.2`, which is private to the Docker host.
+  `dc1.example.internal` -> `172.30.0.2`, which is private to the container host.
   DNS tests from the host: `dig @127.0.0.1 -p 15353 dc1.example.internal` or
   `nslookup -port=15353 dc1.example.internal 127.0.0.1`.
-- **For domain-joining clients**: run the stack on a Linux Docker host and give
-  the container an address that clients can reach:
+- **For domain-joining clients**: run the stack on a Linux Docker or Podman
+  host and give the container an address that clients can reach:
   - a `macvlan` network with an address from your LAN, or
   - host networking (then the container uses the host's IP and ports 53/88/389/445), or
   - a routed bridge subnet that your clients can reach.
@@ -422,10 +542,11 @@ in the range (here `192.168.1.230`), and set `name: samba-ad-net` as before:
 With macvlan, clients use `192.168.1.230` as their DNS server and the container
 is a normal host on the LAN. The `ports:` entries are not needed for this mode.
 Many Linux hosts cannot reach a macvlan container from the host itself; use
-another machine to test. Macvlan is not available on Docker Desktop.
+another machine to test. Macvlan is not available on Docker Desktop. The same
+network settings work with Podman (run the commands with `sudo podman`).
 
-Host networking is simpler when the Docker host can give up ports 53, 88, 389,
-445 and 636: set `network_mode: host`, remove `ports:`, `networks:` and
+Host networking is simpler when the Docker or Podman host can give up ports 53,
+88, 389, 445 and 636: set `network_mode: host`, remove `ports:`, `networks:` and
 `DC_IP`, and use the host IP as the DC address. The host then needs the DNS
 resolver setup below.
 
@@ -479,7 +600,7 @@ sudo ufw allow from 192.168.1.0/24 to any port 8080 proto tcp
 sudo ufw status
 ```
 
-On a host with firewalld:
+On Fedora Server (firewalld is on by default):
 
 ```sh
 sudo firewall-cmd --permanent --add-service=dns --add-service=kerberos \
@@ -498,14 +619,15 @@ To keep the web console off the network, set `WEB_BIND=127.0.0.1` in `.env`,
 re-run `scripts/install.sh`, and use an SSH tunnel
 (`ssh -L 8080:127.0.0.1:8080 user@host`) or a TLS reverse proxy instead.
 
-### Docker firewall
+### Container firewall (Docker and Podman)
 
-On a Linux Docker host:
+On a Linux Docker or Podman host:
 
-- Published ports (`ports:` in `docker-compose.yml`) are handled by Docker.
-  Docker adds its own iptables rules, so ufw INPUT rules do not filter these
-  ports. To keep a published port on localhost only, bind it in
-  `docker-compose.yml`, for example `"127.0.0.1:${WEB_PORT:-8080}:8080"`.
+- Published ports (`ports:` in `docker-compose.yml`) are handled by Docker or
+  Podman (netavark). They add their own firewall rules, so ufw/firewalld INPUT
+  rules do not filter these ports. To keep a published port on localhost only,
+  bind it in `docker-compose.yml`, for example
+  `"127.0.0.1:${WEB_PORT:-8080}:8080"`.
 - Default published ports for testing and the host: 8080 web console, 1389
   LDAP, 1636 LDAPS, 1445 SMB, 15353 DNS (UDP+TCP), 1088 Kerberos. These do not
   let an outside client join the domain, because the domain records point to
@@ -533,8 +655,13 @@ on port 53. Samba forwards names outside the domain to `DNS_FORWARDER`.
 
 1. Stops and disables `systemd-resolved` when it is active.
    `systemd-resolved` listens on 127.0.0.53:53 and would block Samba's DNS
-   listener.
-2. Replaces `/etc/resolv.conf` with a regular file (if it was a link to
+   listener. If it cannot be stopped, the installer writes
+   `/etc/systemd/resolved.conf.d/90-samba-ad.conf` (`DNSStubListener=no`) so it
+   no longer holds port 53.
+2. When systemd is active and `/etc/NetworkManager` exists (Fedora Server),
+   writes `/etc/NetworkManager/conf.d/90-samba-ad.conf` (`dns=none`) and
+   reloads NetworkManager so it does not rewrite `/etc/resolv.conf`.
+3. Replaces `/etc/resolv.conf` with a regular file (if it was a link to
    systemd-resolved) and writes:
 
    ```
@@ -545,9 +672,9 @@ on port 53. Samba forwards names outside the domain to `DNS_FORWARDER`.
    ```
 
    The old file is saved as `/etc/resolv.conf.samba-ad.bak`.
-3. Adds `<host-ip> <DC_HOSTNAME>.<DOMAIN> <DC_HOSTNAME>` to `/etc/hosts` (old
+4. Adds `<host-ip> <DC_HOSTNAME>.<DOMAIN> <DC_HOSTNAME>` to `/etc/hosts` (old
    file: `/etc/hosts.samba-ad.bak`).
-4. Copies the generated Kerberos configuration to `/etc/krb5.conf`.
+5. Copies the generated Kerberos configuration to `/etc/krb5.conf`.
 
 `scripts/provision.sh` writes the same `resolv.conf` and hosts entries again
 on every service start.
@@ -563,9 +690,9 @@ dig @127.0.0.1 _ldap._tcp.example.internal SRV +short
 dig @127.0.0.1 example.internal SOA +short
 ```
 
-`dig` comes from the `dnsutils` / `bind9-dnsutils` package (installed by
-`scripts/install-deps.sh`). `nslookup dc1.example.internal 127.0.0.1` also
-works.
+`dig` comes from the `bind9-dnsutils` package on Debian/Ubuntu or `bind-utils`
+on Fedora (both installed by `scripts/install-deps.sh`).
+`nslookup dc1.example.internal 127.0.0.1` also works.
 
 #### If DNS stops resolving after a reboot, update or network change
 
@@ -574,12 +701,16 @@ Another resolver tool may have taken `/etc/resolv.conf` back. Check:
 ```sh
 systemctl status systemd-resolved     # should be inactive and disabled
 ls -l /etc/resolv.conf                # should be a regular file, not a symlink
+cat /etc/NetworkManager/conf.d/90-samba-ad.conf  # Fedora: should contain dns=none
 ```
 
 Fix it with the same steps the installer uses, then restart the service:
 
 ```sh
 sudo systemctl disable --now systemd-resolved
+sudo mkdir -p /etc/NetworkManager/conf.d
+printf '[main]\ndns=none\n' | sudo tee /etc/NetworkManager/conf.d/90-samba-ad.conf
+sudo systemctl reload NetworkManager
 sudo rm -f /etc/resolv.conf           # only when it is a symlink
 printf 'nameserver 127.0.0.1\nnameserver <host-ip>\nsearch <domain>\noptions timeout:2 attempts:2\n' | sudo tee /etc/resolv.conf
 sudo systemctl restart samba-ad
@@ -588,7 +719,8 @@ sudo systemctl restart samba-ad
 #### Keep systemd-resolved running (optional)
 
 If the host needs `systemd-resolved` for other links, stop it from using port
-53 and keep a regular `/etc/resolv.conf` with `nameserver 127.0.0.1`:
+53 and keep a regular `/etc/resolv.conf` with `nameserver 127.0.0.1`. The
+installer does this automatically when `systemd-resolved` cannot be stopped:
 
 ```sh
 sudo mkdir -p /etc/systemd/resolved.conf.d
@@ -601,7 +733,9 @@ uses Samba directly through `/etc/resolv.conf` (`nameserver 127.0.0.1`).
 
 #### NetworkManager
 
-Stop NetworkManager from rewriting `/etc/resolv.conf`:
+On Fedora Server, NetworkManager is the default network manager. The installer
+writes this setting on hosts where `/etc/NetworkManager` exists; the manual
+steps are:
 
 ```sh
 sudo mkdir -p /etc/NetworkManager/conf.d
@@ -632,19 +766,21 @@ write `/etc/resolv.conf` directly (`sudo bash scripts/install.sh` afterwards).
 #### Restore the old resolver (after uninstall)
 
 ```sh
+sudo rm -f /etc/NetworkManager/conf.d/90-samba-ad.conf
+sudo rm -f /etc/systemd/resolved.conf.d/90-samba-ad.conf
 sudo systemctl enable --now systemd-resolved
 sudo cp /etc/hosts.samba-ad.bak /etc/hosts
 sudo rm -f /etc/resolv.conf
 sudo ln -s /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
-# or restart NetworkManager and let it create /etc/resolv.conf again
+# or reload NetworkManager and let it create /etc/resolv.conf again
 ```
 
-### Docker
+### Docker and Podman
 
 No change to the host resolver is needed to run the container. At start the
 container writes its own `/etc/resolv.conf` (`nameserver 127.0.0.1` and the
 container IP). Samba listens on port 53 inside the container and forwards
-other names to `DNS_FORWARDER`.
+other names to `DNS_FORWARDER`. This applies to the Docker and Podman options.
 
 Docker's embedded DNS does not conflict with this setup. On a user-defined
 network, Docker runs its own DNS at `127.0.0.11:53` in each container. It
@@ -665,9 +801,14 @@ errors.
 - With `network_mode: host` there is no Docker DNS. The container uses the
   host's port 53 and the host resolver setup from the direct install applies
   (`systemd-resolved` must not hold port 53; see above).
+- **Podman**: Podman resolves container names with aardvark-dns on the network
+  gateway, outside the DC container. It does not conflict with Samba on port 53
+  inside the container. The DC container replaces its own `/etc/resolv.conf`
+  with Samba; give client containers `--dns 172.30.0.2`.
 
-To make a Linux Docker host use the AD DNS, point the host at the container IP
-(`172.30.0.2`) or at the LAN address when you use macvlan or host networking.
+To make a Linux Docker or Podman host use the AD DNS, point the host at the
+container IP (`172.30.0.2`) or at the LAN address when you use macvlan or host
+networking.
 With `systemd-resolved`:
 
 ```sh
@@ -693,9 +834,9 @@ dig @127.0.0.1 -p 15353 dc1.example.internal +short
 dig @127.0.0.1 -p 15353 _ldap._tcp.example.internal SRV +short
 ```
 
-To serve DNS on port 53 from a Docker host, use host networking on a Linux
-Docker host (then the resolver steps from the direct install apply) or use the
-direct install.
+To serve DNS on port 53 from a Docker or Podman host, use host networking on a
+Linux Docker or Podman host (then the resolver steps from the direct install
+apply) or use the direct install.
 
 ## Security notes
 
@@ -708,8 +849,8 @@ direct install.
   LDAP on TCP. Use LDAPS (port 636, published on 1636) or SASL/Kerberos for
   clients, and keep the LDAP port off untrusted networks.
 - `svc-web` is a Domain Admin with a password stored only in the root-only
-  `/var/lib/samba-web` directory (the `web-data` volume in Docker). Protect
-  root access to the host or Docker.
+  `/var/lib/samba-web` directory (the `web-data` volume in Docker and Podman).
+  Protect root access to the host, Docker or Podman (run Podman as root).
 - `.env` and `/etc/samba-ad/samba-ad.env` contain `ADMIN_PASSWORD`. `.env` is
   ignored by Git and excluded from the image. Both should stay mode `600`.
 - File shares created in the console get directories with mode `0777`, so SMB
@@ -752,6 +893,9 @@ samba-tool domain backup restore --backup-file="$FILE" --newservername=DC1 --tar
 touch /var/lib/samba/private/.provision-complete
 ```
 
+With Podman, use `sudo podman run` in place of `docker run` and the Podman
+volume names (`sudo podman volume ls`, for example `samba-ad_samba-backups`).
+
 On a direct install, run the same `samba-tool domain backup restore` command
 on the host after `systemctl stop samba-ad`, and copy the restored files into
 `/var/lib/samba` and `/etc/samba`, then start the service again.
@@ -776,6 +920,22 @@ docker compose restart samba-ad          # restart everything (data is kept)
 - Restarting Samba from the console applies DNS forwarder changes; share changes reload without restart.
 - Updating the image: `git pull`, then `docker compose up -d --build` (volumes and domain are kept).
 - Complete reset: `docker compose down -v`, then `docker compose up -d --build` provisions a new domain.
+
+### Podman
+
+```sh
+sudo podman-compose logs -f samba-ad     # container logs (provision + supervisord)
+sudo podman ps                           # health status
+sudo podman exec samba-ad supervisorctl -c /opt/samba-ad/supervisord.conf status
+sudo podman-compose restart samba-ad     # restart everything (data is kept)
+```
+
+- Logs inside the container use the same paths as Docker: `/var/log/web.log`,
+  `/var/log/samba/samba-process.log`, `/var/log/samba-ad-backup-scheduler.log`.
+- Updating the image: `git pull`, then `sudo podman-compose up -d --build`
+  (volumes and domain are kept).
+- Complete reset: `sudo podman-compose down -v`, then
+  `sudo podman-compose up -d --build` provisions a new domain.
 
 ### Direct install
 
@@ -808,32 +968,37 @@ Inside the host shell you can use `samba-tool` directly, for example
   Docker); the console creates directories below that path only.
 - Domain-provisioning settings (domain names, Administrator password, DC IP)
   cannot be changed from the console after provisioning.
-- Direct install supports Debian and Ubuntu hosts (`apt-get`). The systemd unit
-  is written by `scripts/install.sh`; on hosts without systemd the script starts
-  `supervisord` directly.
+- Direct install supports Debian/Ubuntu (`apt-get`) and Fedora (`dnf`) hosts;
+  tested on Debian 12 and Fedora 44. The systemd unit is written by
+  `scripts/install.sh`; on hosts without systemd the script starts `supervisord`
+  in the background.
+- The Fedora container requires rootful Podman (`sudo`) and uses Samba 4.24
+  (Fedora 44); the Debian container uses Samba 4.17. The Podman path was tested
+  inside a privileged Fedora 44 container with rootful Podman 5.8 and
+  podman-compose 1.6, not on a bare Fedora host.
 
 ## Repository layout
 
 ```
-docker-compose.yml        Compose stack: network, ports, volumes (Docker install)
-Dockerfile                Debian 12 image; copies the project and runs scripts/install-deps.sh (Docker install)
+docker-compose.yml        Compose stack: network, ports, volumes (Docker and Podman)
+Dockerfile                Debian 12 or Fedora image (BASE_IMAGE); runs scripts/install-deps.sh (Docker and Podman)
 .dockerignore             Keeps secrets, docs and local files out of the image
 supervisord.conf          Runs samba, web and backup programs via scripts/*.sh (both installs)
 requirements.txt          Flask, gunicorn, ldap3
 scripts/lib.sh            Shared helpers: paths, env loading, logging, IP and password helpers
-scripts/install-deps.sh   OS packages + Python venv (Dockerfile and direct install)
+scripts/install-deps.sh   OS packages (apt-get or dnf) + Python venv (container and direct install)
 scripts/provision.sh      Host prep, provisioning, smb.conf, krb5, service account (Docker and direct install)
 scripts/run-samba.sh      Samba foreground process
 scripts/run-web.sh        gunicorn web console process
 scripts/backup-daily.sh   Online backup scheduler
 scripts/patch-smb-conf.py Updates [global] settings in smb.conf
-scripts/docker-entrypoint.sh  Container entrypoint: provision.sh + supervisord
-scripts/install.sh        Direct install on Debian/Ubuntu: config, deps, provision, systemd service
+scripts/docker-entrypoint.sh  Container entrypoint (Docker and Podman): provision.sh + supervisord
+scripts/install.sh        Direct install on Debian/Ubuntu/Fedora: config, deps, provision, systemd service
 scripts/uninstall.sh      Remove the direct install (optional --purge)
 web/app.py                Flask JSON API (LDAP + samba-tool)
 web/templates/            login.html, index.html
 web/static/               app.js, style.css
-.env.example              Template configuration; copy to .env
+.env.example              Template configuration; copy to .env (BASE_IMAGE selects the container base)
 README.md                 This file
 HOW-TO-USE.md             Web console and administration guide
 ```

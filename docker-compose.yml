@@ -5,6 +5,10 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        # Debian 12 by default (Docker). Set BASE_IMAGE=fedora:44 in .env
+        # to build the Fedora container (Podman on Fedora).
+        BASE_IMAGE: ${BASE_IMAGE:-debian:12-slim}
     image: samba-ad-web:latest
     container_name: samba-ad
     hostname: ${DC_HOSTNAME:-dc1}

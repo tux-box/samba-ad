@@ -23,32 +23,40 @@ if [[ "${BACKUP_ENABLED:-true}" != "true" ]]; then
 fi
 
 make_backup() {
-    local stamp target pass
+    local stamp target pass output
     stamp="$(date -u +%Y%m%d-%H%M%S)"
     target="$DIR/online-$stamp"
     [[ -r "$CREDS" ]] || { log "Missing service credentials: $CREDS"; return 1; }
     pass="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["password"])' "$CREDS")" || return 1
     mkdir -p "$target"
-    if samba-tool domain backup online --server=127.0.0.1 --targetdir="$target" \
-            -U "svc-web%$pass" >/dev/null 2>&1; then
+    if output="$(samba-tool domain backup online --server=127.0.0.1 --targetdir="$target" \
+            -U "svc-web%$pass" 2>&1)"; then
         log "Backup created: $target"
         ls -1dt "$DIR"/online-* 2>/dev/null | tail -n +"$((KEEP + 1))" | while IFS= read -r old; do
             [[ -n "$old" ]] && rm -rf -- "$old"
         done
     else
-        log "Backup failed for $target"
+        log "Backup failed for $target: $(printf '%s\n' "$output" | tail -n 3 | tr '\n' ' ' | cut -c1-300)"
         rmdir "$target" 2>/dev/null || true
         return 1
     fi
 }
 
-# Wait for the DC to become ready after start.
+# Wait for the DC to become ready after start, then create the first backup.
+# The DC can accept LDAP before DNS/SMB are fully ready, so retry the first
+# backup a few times instead of waiting for the next interval.
 for _ in $(seq 1 60); do
     if samba-tool domain info 127.0.0.1 >/dev/null 2>&1; then break; fi
     sleep 5
 done
 
-make_backup
+for attempt in 1 2 3 4; do
+    if make_backup; then break; fi
+    if [[ "$attempt" -lt 4 ]]; then
+        log "Backup attempt $attempt failed; retrying in 15 seconds."
+        sleep 15
+    fi
+done
 while true; do
     interval="$(( ${BACKUP_INTERVAL_HOURS:-$(cat "$DIR/.schedule" 2>/dev/null || echo 24)} * 3600 ))"
     [[ "$interval" -gt 0 ]] || interval=86400

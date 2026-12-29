@@ -11,7 +11,7 @@ source "$SCRIPT_DIR/lib.sh"
 
 [[ $EUID -eq 0 ]] || die "Run as root: sudo bash scripts/uninstall.sh [--purge]"
 if is_container; then
-    log "Note: this looks like a container. For Docker, use 'docker compose down' ('-v' deletes data) instead. Continuing with the direct uninstall."
+    log "Note: this looks like a container. For Docker, use 'docker compose down' ('-v' deletes data); for Podman, use 'podman-compose down' ('-v' deletes data). Continuing with the direct uninstall."
 fi
 
 PURGE=false
@@ -42,4 +42,4 @@ else
     log "Domain data is kept. Run with --purge to delete it."
 fi
 
-log "Uninstall complete. Host name, /etc/hosts and /etc/resolv.conf changes stay until you revert them by hand (backups: /etc/hosts.samba-ad.bak, /etc/resolv.conf.samba-ad.bak, /etc/samba/smb.conf.samba-ad.bak)."
+log "Uninstall complete. Host name, /etc/hosts, /etc/resolv.conf, systemd-resolved and NetworkManager changes stay until you revert them by hand (backups: /etc/hosts.samba-ad.bak, /etc/resolv.conf.samba-ad.bak, /etc/samba/smb.conf.samba-ad.bak; drop-ins: /etc/systemd/resolved.conf.d/90-samba-ad.conf, /etc/NetworkManager/conf.d/90-samba-ad.conf)."

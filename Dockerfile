@@ -1,4 +1,9 @@
-FROM debian:12-slim
+# Base image. The default is Debian 12 for Docker. For the Fedora container
+# with Podman, set BASE_IMAGE to a Fedora release, for example fedora:44:
+#   docker build --build-arg BASE_IMAGE=fedora:44 -t samba-ad-web:latest .
+#   (docker compose / podman-compose read BASE_IMAGE from .env)
+ARG BASE_IMAGE=debian:12-slim
+FROM ${BASE_IMAGE}
 
 ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \
@@ -11,7 +16,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
 COPY . /opt/samba-ad
 
 # Install Samba AD DC, helper tools and the Python environment with the shared
-# dependency script (also used by scripts/install.sh on a host).
+# dependency script (apt-get on Debian/Ubuntu, dnf on Fedora). Also used by
+# scripts/install.sh on a host.
 RUN chmod 0755 /opt/samba-ad/scripts/*.sh /opt/samba-ad/scripts/*.py \
     && /opt/samba-ad/scripts/install-deps.sh
 
