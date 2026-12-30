@@ -1,11 +1,7 @@
 #!/usr/bin/env bash
-# Direct-install host preparation only. Never used in Docker or Podman.
+# Host preparation for the direct install.
 #
-# The container path is: Dockerfile -> scripts/docker-entrypoint.sh ->
-# scripts/provision.sh -> supervisord. Containers do not touch host IPv6,
-# host resolvers or host services.
-#
-# The direct-install path is: scripts/install.sh -> scripts/install-deps.sh ->
+# The install path is: scripts/install.sh -> scripts/install-deps.sh ->
 # scripts/prepare-host.sh (this script) -> scripts/provision.sh -> systemd.
 # Packages are installed first, before the host resolver is stopped, so package
 # downloads still use working DNS.
@@ -28,12 +24,6 @@ source "$SCRIPT_DIR/lib.sh"
 load_env
 
 [[ $EUID -eq 0 ]] || die "Run as root (for example: sudo bash scripts/prepare-host.sh)."
-if is_container; then
-    # The container path (Docker/Podman image) never calls this script. This
-    # case is a direct install tested inside a container: systemd and sysctl
-    # changes may not apply, so log a note and continue.
-    log "Note: this looks like a container. The container path does not use this script; continuing the direct-install host preparation."
-fi
 
 RUNNING=false
 case "${1:-}" in

@@ -1,12 +1,10 @@
 #!/usr/bin/env bash
 # Direct install on a Debian, Ubuntu or Fedora host (dedicated domain controller).
 #
-# Direct-install path (containers use scripts/docker-entrypoint.sh instead):
-# configuration -> install-deps.sh (before any DNS change) -> prepare-host.sh
-# (IPv6 off by default, free port 53, stop host resolvers) -> provision.sh ->
-# systemd service that runs supervisord (Samba + web console + backups).
-# Shares provision.sh, run-samba.sh, run-web.sh and backup-daily.sh with the
-# container image.
+# Install path: configuration -> install-deps.sh (before any DNS change) ->
+# prepare-host.sh (IPv6 off by default, free port 53, stop host resolvers) ->
+# provision.sh -> systemd service that runs supervisord (Samba + web console
+# + backups).
 set -Eeuo pipefail
 
 LOG_TAG="install"
@@ -16,10 +14,7 @@ source "$SCRIPT_DIR/lib.sh"
 
 [[ $EUID -eq 0 ]] || die "Run as root: sudo bash scripts/install.sh"
 if ! command -v apt-get >/dev/null 2>&1 && ! command -v dnf >/dev/null 2>&1; then
-    die "Direct install supports Debian/Ubuntu (apt-get) and Fedora (dnf) hosts. For other systems use the container image (Docker or Podman)."
-fi
-if is_container; then
-    log "Note: this looks like a container. For Docker, use 'docker compose up -d --build'; for Podman, use 'podman-compose up -d --build'. Continuing with the direct install."
+    die "This install supports Debian/Ubuntu (apt-get) and Fedora (dnf) hosts."
 fi
 
 UNIT_NAME="samba-ad.service"
@@ -76,15 +71,15 @@ elif supervisorctl -c "$PROJECT_DIR/supervisord.conf" status >/dev/null 2>&1; th
 fi
 
 # ---------------------------------------------------------------------------
-# 2. Packages and Python environment (shared with the Docker image)
+# 2. Packages and Python environment
 # ---------------------------------------------------------------------------
 bash "$PROJECT_DIR/scripts/install-deps.sh"
 
 # ---------------------------------------------------------------------------
-# 3. Host preparation (direct install only)
+# 3. Host preparation
 # ---------------------------------------------------------------------------
 # Packages are installed in step 2, before this script stops the host resolver
-# and takes port 53. This script never runs in the container path.
+# and takes port 53.
 if [[ "$ALREADY_RUNNING" == true ]]; then
     bash "$PROJECT_DIR/scripts/prepare-host.sh" --running
 else
@@ -92,7 +87,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 4. Provision the domain and apply settings (shared with Docker)
+# 4. Provision the domain and apply settings
 # ---------------------------------------------------------------------------
 bash "$PROJECT_DIR/scripts/provision.sh"
 

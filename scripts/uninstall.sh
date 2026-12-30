@@ -10,9 +10,6 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib.sh"
 
 [[ $EUID -eq 0 ]] || die "Run as root: sudo bash scripts/uninstall.sh [--purge]"
-if is_container; then
-    log "Note: this looks like a container. For Docker, use 'docker compose down' ('-v' deletes data); for Podman, use 'podman-compose down' ('-v' deletes data). Continuing with the direct uninstall."
-fi
 
 PURGE=false
 case "${1:-}" in

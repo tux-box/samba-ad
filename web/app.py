@@ -382,7 +382,7 @@ def samba_tool(args, use_creds=False, timeout=90):
     except subprocess.TimeoutExpired:
         raise ApiError("The Samba command timed out.", 504)
     except FileNotFoundError:
-        raise ApiError("samba-tool is not installed in the container.", 500)
+        raise ApiError("samba-tool is not installed on this host.", 500)
     if proc.returncode != 0:
         raise ApiError(_tool_error_text(proc), 400)
     return proc
@@ -1098,7 +1098,7 @@ def api_user_password(user_id):
     if not entry:
         raise ApiError("User not found.", 404)
     if first(entry, "sAMAccountName").lower() == SVC_USERNAME:
-        raise ApiError("The web console service account password is managed by the container.", 403)
+        raise ApiError("The web console service account password is managed by the server.", 403)
     _set_password(conn, dn, password, bool(data.get("mustChange")))
     return {"dn": dn}
 
@@ -1850,7 +1850,7 @@ def _validate_share_data(data, existing_path=None):
         raise ApiError("Share path is required.")
     path = path.rstrip("/") or "/"
     if not path.startswith("/"):
-        raise ApiError("Share path must be an absolute path inside the container.")
+        raise ApiError("Share path must be an absolute path on the host.")
     forbidden = ("/etc", "/proc", "/sys", "/dev", "/run", "/boot", "/var/lib/samba", "/var/lib/samba-web")
     if path == "/" or any(path == bad or path.startswith(bad + "/") for bad in forbidden):
         raise ApiError("That path cannot be used for a share.")
@@ -1900,7 +1900,7 @@ def api_share_create():
 
 
 def _prepare_share_dir(path):
-    # The share directory lives inside the container. World-writable by default
+    # The share directory lives on the host. World-writable by default
     # so that SMB share permissions and AD accounts decide access.
     try:
         target = Path(path)

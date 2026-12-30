@@ -1,16 +1,14 @@
 #!/usr/bin/env bash
-# Shared helpers for all samba-ad scripts. Used by the Docker image and by a
-# direct install on a Linux host, so both run the same code.
+# Shared helpers for all samba-ad scripts (direct install on a Linux host).
 # shellcheck shell=bash
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 export SAMBA_AD_PROJECT="$PROJECT_DIR"
-# Runtime env file. Docker passes values as container env (no file needed).
-# A direct install keeps them in /etc/samba-ad/samba-ad.env.
+# Runtime env file. The install script keeps a copy in /etc/samba-ad/samba-ad.env.
 export SAMBA_AD_ENV="${SAMBA_AD_ENV:-$PROJECT_DIR/.env}"
 
-# Fixed data paths, identical in the container and on a host.
+# Fixed data paths on the host.
 SAMBA_DATA_DIR="/var/lib/samba"
 SAMBA_ETC_DIR="/etc/samba"
 WEB_DATA_DIR="${WEB_DATA_DIR:-/var/lib/samba-web}"
@@ -21,10 +19,7 @@ VENV_DIR="/opt/venv"
 log() { printf '[%s] %s\n' "${LOG_TAG:-samba-ad}" "$*"; }
 die() { printf '[%s] ERROR: %s\n' "${LOG_TAG:-samba-ad}" "$*" >&2; exit 1; }
 
-is_container() { [[ -f /.dockerenv ]] || [[ -f /run/.containerenv ]]; }
-
-# Load configuration. Values from the process environment win when no file is
-# present (Docker). If an env file exists, its values are exported.
+# Load configuration from the env file (if present) and apply defaults.
 load_env() {
     if [[ -r "$SAMBA_AD_ENV" ]]; then
         set -a
@@ -81,7 +76,7 @@ detect_iface() {
         iface="$(ip -4 -o addr show scope global 2>/dev/null |
             awk '{print $2; exit}' | cut -d@ -f1)"
     fi
-    # Fallback for the container network when no route is available.
+    # Last fallback when no route or address is available.
     [[ -n "$iface" ]] || iface="eth0"
     printf '%s' "$iface"
 }

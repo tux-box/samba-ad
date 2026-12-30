@@ -426,7 +426,7 @@
         '</div>' +
         '<div class="dash-stack">' +
           '<div class="card">' +
-            '<div class="card-head"><div><h2>Services</h2><div class="sub">Container processes</div></div>' +
+            '<div class="card-head"><div><h2>Services</h2><div class="sub">Supervised processes</div></div>' +
               '<button class="btn btn-ghost btn-sm" id="dashRestart">' + icon('refresh') + ' Restart Samba</button></div>' +
             '<div class="card-body">' +
               (services.length ? services.map((svc) =>
@@ -1584,7 +1584,7 @@
     const shares = data.shares;
 
     view().innerHTML =
-      '<p class="page-desc">SMB shares are defined in <span class="mono">smb.conf</span> and reloaded without a restart. Share directories live in the container (volume <span class="mono">samba-shares</span>). Access is controlled by the share permissions and the AD accounts or groups listed here.</p>' +
+      '<p class="page-desc">SMB shares are defined in <span class="mono">smb.conf</span> and reloaded without a restart. Share directories live on the host (default <span class="mono">/srv/samba/shares</span>). Access is controlled by the share permissions and the AD accounts or groups listed here.</p>' +
       '<div class="card"><div class="table-wrap"><table class="table">' +
         '<thead><tr><th>Share</th><th>Path</th><th>Access</th><th>Allowed users</th><th class="right">Actions</th></tr></thead>' +
         '<tbody>' +
@@ -1628,7 +1628,7 @@
       (editing ? '' :
         inputField('Share name', 'name', '', { required: true, placeholder: 'projects', hint: 'Visible in \\\\' + META.fqdn + '\\sharename.' })) +
       inputField('Directory path', 'path', editing ? share.path : '/srv/samba/shares/', {
-        required: true, hint: 'Absolute path inside the container. The directory is created if it does not exist.'
+        required: true, hint: 'Absolute path on the host. The directory is created if it does not exist.'
       }) +
       inputField('Comment', 'comment', editing ? share.comment : '', { placeholder: 'Project files' }) +
       checkField('Read only', 'readOnly', editing ? share.readOnly : false) +
@@ -1755,7 +1755,7 @@
     view().innerHTML =
       '<div class="dash-stack">' +
         '<div class="card">' +
-          '<div class="card-head"><div><h2>Services</h2><div class="sub">Processes supervised in the container</div></div>' +
+          '<div class="card-head"><div><h2>Services</h2><div class="sub">Processes supervised on this host</div></div>' +
             '<div class="toolbar-right"><button class="btn btn-ghost btn-sm" id="refreshSystemBtn">' + icon('refresh') + ' Refresh</button>' +
             '<button class="btn btn-ghost btn-sm" id="restartSambaBtn">Restart Samba</button></div></div>' +
           '<div class="table-wrap"><table class="table">' +
@@ -1781,7 +1781,7 @@
           '</tbody></table></div>' +
         '</div>' +
         '<div class="card">' +
-          '<div class="card-head"><div><h2>Logs</h2><div class="sub">Recent output from container processes</div></div>' +
+          '<div class="card-head"><div><h2>Logs</h2><div class="sub">Recent output from supervised processes</div></div>' +
             '<div class="toolbar-right">' +
               '<select class="select" id="logSourceSelect" style="width:auto">' +
                 ['samba', 'web', 'backup'].map((source) => '<option value="' + source + '"' + (source === logSource ? ' selected' : '') + '>' +

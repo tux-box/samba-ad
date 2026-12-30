@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install operating system packages and the Python virtual environment for the
 # Samba AD DC and the web console.
-# Used by the Dockerfile and by scripts/install.sh (direct install).
+# Used by scripts/install.sh.
 # Supports Debian/Ubuntu (apt-get) and Fedora (dnf).
 set -Eeuo pipefail
 
@@ -82,7 +82,7 @@ elif command -v dnf >/dev/null 2>&1; then
     dnf clean all >/dev/null 2>&1 || true
     rm -rf /var/cache/dnf /var/cache/libdnf5
 else
-    die "This project supports Debian/Ubuntu (apt-get) and Fedora (dnf) hosts, plus the container image built from Dockerfile."
+    die "This project supports Debian/Ubuntu (apt-get) and Fedora (dnf) hosts."
 fi
 
 log "Preparing the Python environment ($VENV_DIR)..."

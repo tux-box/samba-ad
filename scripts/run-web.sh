@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Run the web console (gunicorn). Started by supervisord in the container and
-# by the samba-ad systemd service on a direct install.
+# Run the web console (gunicorn). Started by supervisord under the samba-ad
+# systemd service.
 set -Eeuo pipefail
 
 LOG_TAG="web"

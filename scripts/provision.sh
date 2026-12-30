@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Prepare the host and provision the Samba AD domain on first run, then apply
 # the site settings, Kerberos configuration and the web service account.
-# Idempotent: run it on every start (Docker) or from scripts/install.sh.
+# Idempotent: run it on every service start and from scripts/install.sh.
 set -Eeuo pipefail
 
 LOG_TAG="provision"
@@ -19,9 +19,6 @@ FQDN="${DC_HOSTNAME}.${DOMAIN}"
 PROVISION_MARKER="/var/lib/samba/private/.provision-complete"
 PATCH_SMB="$PROJECT_DIR/scripts/patch-smb-conf.py"
 
-MODE="host"
-if is_container; then MODE="container"; fi
-
 # ---------------------------------------------------------------------------
 # 1. Directories, host name, hosts file and resolver
 # ---------------------------------------------------------------------------
@@ -37,13 +34,13 @@ IFACE="$(detect_iface "$DNS_FORWARDER")"
 # Make the DC FQDN resolve locally before provisioning and on every start.
 # Rewrite any existing hosts line that carries the short name so the FQDN is
 # the canonical name returned by getaddrinfo()/gethostname() lookups.
-python3 - "$IP" "$FQDN" "$DC_HOSTNAME" "$MODE" <<'PY'
+python3 - "$IP" "$FQDN" "$DC_HOSTNAME" <<'PY'
 import sys
 from pathlib import Path
 
-ip, fqdn, short, mode = sys.argv[1:5]
+ip, fqdn, short = sys.argv[1:4]
 path = Path("/etc/hosts")
-if mode == "host" and path.exists():
+if path.exists():
     backup = Path("/etc/hosts.samba-ad.bak")
     if not backup.exists():
         backup.write_bytes(path.read_bytes())
@@ -64,9 +61,7 @@ PY
 
 # Set the short host name so the FQDN is derived from the hosts file.
 if [[ "$(hostname -s 2>/dev/null || hostname)" != "$DC_HOSTNAME" ]]; then
-    if [[ "$MODE" == "container" ]]; then
-        hostname "$DC_HOSTNAME" 2>/dev/null || true
-    elif command -v hostnamectl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    if command -v hostnamectl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
         log "Setting the host name to $DC_HOSTNAME..."
         hostnamectl set-hostname "$DC_HOSTNAME" || die "Could not set the host name to $DC_HOSTNAME."
     else
@@ -74,7 +69,7 @@ if [[ "$(hostname -s 2>/dev/null || hostname)" != "$DC_HOSTNAME" ]]; then
     fi
 fi
 
-log "Mode: $MODE, IP: $IP, interface: $IFACE, host: $FQDN, domain: $NETBIOS, realm: $REALM"
+log "IP: $IP, interface: $IFACE, host: $FQDN, domain: $NETBIOS, realm: $REALM"
 
 # ---------------------------------------------------------------------------
 # 2. First-start provisioning
@@ -93,7 +88,7 @@ if [[ ! -f "$PROVISION_MARKER" ]]; then
         log "It is also saved in $WEB_DATA_DIR/initial-admin-password.txt"
     fi
     log "No existing domain database found. Provisioning $REALM ..."
-    if [[ -f /etc/samba/smb.conf && "$MODE" == "host" && ! -f /etc/samba/smb.conf.samba-ad.bak ]]; then
+    if [[ -f /etc/samba/smb.conf && ! -f /etc/samba/smb.conf.samba-ad.bak ]]; then
         cp -a /etc/samba/smb.conf /etc/samba/smb.conf.samba-ad.bak
     fi
     rm -f /etc/samba/smb.conf
@@ -110,7 +105,7 @@ if [[ ! -f "$PROVISION_MARKER" ]]; then
         --option="idmap_ldb:use rfc2307=yes" \
         --option="ldap server require strong auth=no" \
         --option="netbios name=${DC_HOSTNAME^^}"; then
-        die "Domain provisioning failed. In Docker, check that the container has CAP_SYS_ADMIN (cap_add: SYS_ADMIN) and a writable /var/lib/samba volume, then restart. On a host, check the log above."
+        die "Domain provisioning failed. Check the log above, then run scripts/install.sh again."
     fi
     touch "$PROVISION_MARKER"
     unset ADMIN_PASSWORD
@@ -140,15 +135,14 @@ if [[ -f /var/lib/samba/private/krb5.conf ]]; then
 fi
 
 # Point the resolver at Samba's internal DNS so samba-tool and local tools
-# resolve the AD domain. In a container /etc/resolv.conf is a bind mount, so
-# it must be rewritten in place. On a host a symlink (systemd-resolved) is
-# replaced by a regular file after a backup is saved.
-python3 - "$IP" "$DOMAIN" "$MODE" <<'PY'
+# resolve the AD domain. A symlink (systemd-resolved) is replaced by a regular
+# file after a backup is saved.
+python3 - "$IP" "$DOMAIN" <<'PY'
 import os
 import sys
 from pathlib import Path
 
-ip, domain, mode = sys.argv[1:4]
+ip, domain = sys.argv[1:3]
 path = Path("/etc/resolv.conf")
 content = (
     "nameserver 127.0.0.1\n"
@@ -156,13 +150,12 @@ content = (
     f"search {domain}\n"
     "options timeout:2 attempts:2\n"
 )
-if mode == "host":
-    if path.exists() and not Path("/etc/resolv.conf.samba-ad.bak").exists():
-        Path("/etc/resolv.conf.samba-ad.bak").write_bytes(path.read_bytes())
-    if path.is_symlink():
-        path.unlink()
-    elif path.exists():
-        os.chmod(path, 0o644)
+if path.exists() and not Path("/etc/resolv.conf.samba-ad.bak").exists():
+    Path("/etc/resolv.conf.samba-ad.bak").write_bytes(path.read_bytes())
+if path.is_symlink():
+    path.unlink()
+elif path.exists():
+    os.chmod(path, 0o644)
 path.write_text(content)
 PY
 

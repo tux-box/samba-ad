@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Make sure the DC host name has correct forward and reverse records in AD DNS.
-# Started as a one-shot program by supervisord after Samba starts (Docker,
-# Podman and direct install). It uses DC_HOSTNAME, DOMAIN and the host IP
-# (detect_ip on a host, the container IP in Docker/Podman), waits for Samba's
+# Started as a one-shot program by supervisord after Samba starts. It uses
+# DC_HOSTNAME, DOMAIN and the host IP (detect_ip), waits for Samba's
 # directory and DNS services, and reliably adds or updates:
 #
 #   <DC_HOSTNAME>.<DOMAIN>  A    <IP>
@@ -25,8 +24,6 @@ load_env
 : "${DOMAIN:?DOMAIN is required (for example example.internal)}"
 DC_HOSTNAME="${DC_HOSTNAME:-$(hostname -s 2>/dev/null || hostname)}"
 FQDN="${DC_HOSTNAME}.${DOMAIN}"
-MODE="host"
-if is_container; then MODE="container"; fi
 
 IP="$(detect_ip "$DNS_FORWARDER")"
 if [[ -z "$IP" ]]; then
@@ -34,7 +31,7 @@ if [[ -z "$IP" ]]; then
     exit 1
 fi
 
-log "Checking host records for $FQDN ($IP, mode: $MODE)..."
+log "Checking host records for $FQDN ($IP)..."
 
 # Credentials for DNS RPC calls: the svc-web service account (Domain Admins),
 # with the Administrator password as fallback.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Open the DC ports in the host firewall for a direct install.
+# Open the DC ports in the host firewall.
 # Called by scripts/install.sh (also safe to run again: sudo bash scripts/firewall.sh).
 #
 # Ports:
@@ -8,10 +8,8 @@
 #     kpasswd 464, LDAP 389, LDAPS 636, SMB 445, RPC 135, NetBIOS 137-139,
 #     Global Catalog 3268/3269). See README.md, Ports.
 # Supported firewalls: firewalld (Fedora Server) and ufw (Debian/Ubuntu).
-# Docker and Podman manage the rules for published container ports themselves,
-# so the script does nothing inside a container.
 #
-# Exit codes: 0 = rules added (or not needed in a container),
+# Exit codes: 0 = rules added,
 #             2 = no active firewalld or ufw found,
 #             1 = firewall command failed.
 set -Eeuo pipefail
@@ -23,11 +21,6 @@ source "$SCRIPT_DIR/lib.sh"
 load_env
 
 [[ $EUID -eq 0 ]] || die "Run as root (for example: sudo bash scripts/firewall.sh)."
-
-if is_container; then
-    log "Container detected: Docker/Podman manage the published ports. No host firewall rules are added."
-    exit 0
-fi
 
 WEB_PORT="${WEB_PORT:-8080}"
 WEB_BIND="${WEB_BIND:-0.0.0.0}"

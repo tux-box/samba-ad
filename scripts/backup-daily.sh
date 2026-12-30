@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Periodically creates an online Samba AD backup and keeps the newest backups.
-# Started by supervisord (container and direct install). Controlled by
+# Started by supervisord. Controlled by
 # BACKUP_ENABLED (default true), BACKUP_INTERVAL_HOURS (default 24) and
 # BACKUP_KEEP (default 7). Exits 0 without restarting when backups are disabled.
 set -u
