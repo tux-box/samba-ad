@@ -113,7 +113,7 @@ supervisord (container PID 1, or systemd service samba-ad on a direct install)
 | `scripts/install-deps.sh` | Installs Samba AD DC, tools and the Python virtual environment (`/opt/venv`). Uses `apt-get` on Debian/Ubuntu and `dnf` on Fedora. Used by `Dockerfile` and `scripts/install.sh` (before any DNS change) |
 | `scripts/prepare-host.sh` | Direct install only: stops distribution Samba units, disables IPv6 by default (`DISABLE_IPV6`), stops `systemd-resolved` or frees port 53, stops NetworkManager rewriting `/etc/resolv.conf`, and checks free ports. Not used by the container path |
 | `scripts/provision.sh` | Detects the IP and primary network interface (not hardcoded `eth0`); prepares host name, `/etc/hosts` and DNS resolver; provisions the domain on first run; patches `smb.conf`; installs `krb5.conf`; creates the `svc-web` service account and web secret. Used by `scripts/docker-entrypoint.sh` and `scripts/install.sh` |
-| `scripts/ensure-dns.sh` | One-shot startup check (supervisord program `dnsrecord`): waits for Samba AD DNS, then adds or updates the host A record and removes stale IPs |
+| `scripts/ensure-dns.sh` | One-shot startup check (supervisord program `dnsrecord`): waits for Samba AD DNS, then adds or updates the host A record, creates the matching reverse lookup zone, and adds or corrects the PTR record for the host IP |
 | `scripts/firewall.sh` | Direct install only: opens the DC ports in firewalld or ufw |
 | `scripts/run-samba.sh` | Runs Samba in the foreground. Started by supervisord |
 | `scripts/run-web.sh` | Runs gunicorn for the web console. Started by supervisord |
@@ -352,8 +352,8 @@ Fedora 44 (Samba 4.24).
    `SAMBA_AD_ENV=/etc/samba-ad/samba-ad.env`. The unit is enabled and started
    (or restarted on a re-run). Supervisord starts Samba, the web console, the
    backup scheduler and the one-shot `scripts/ensure-dns.sh` check, which waits
-   for Samba AD DNS and adds or updates the host A record. Without systemd the
-   script starts `supervisord` in the background and continues.
+   for Samba AD DNS and adds or updates the host A and PTR records. Without
+   systemd the script starts `supervisord` in the background and continues.
 6. Runs `scripts/firewall.sh` to open the DC ports in the host firewall when
    firewalld (Fedora Server) or ufw (Debian/Ubuntu) is active. The script
    reads `WEB_PORT` from `.env` for the web console port; the AD ports are
@@ -544,7 +544,11 @@ the service starts, `scripts/ensure-dns.sh` runs from supervisord: it uses
 `DC_HOSTNAME` and `DOMAIN` from `.env` and the host IP, waits up to 180 seconds
 for Samba's directory and DNS services, finds the AD zone for `DOMAIN`, and
 adds or updates `<DC_HOSTNAME>` A `<host-ip>`. It removes stale A records for
-the same name. A failed check is retried by supervisord. The result is in
+the same name. It also creates the reverse lookup zone for the host IP
+(for example `1.181.10.in-addr.arpa` for `10.181.1.219/24`) and adds or
+corrects the PTR record `<host-ip>` PTR `<DC_HOSTNAME>.<DOMAIN>`. A wrong PTR
+for the host IP (for example a `localdomain` name from DHCP) is replaced. A
+failed check is retried by supervisord. The result is in
 `/var/log/samba-ad-dns-record.log`.
 
 See [Firewall configuration](#firewall-configuration) and
@@ -791,6 +795,7 @@ hostname -f                            # -> dc1.example.internal
 dig @127.0.0.1 dc1.example.internal A +short
 dig @127.0.0.1 _ldap._tcp.example.internal SRV +short
 dig @127.0.0.1 example.internal SOA +short
+dig @127.0.0.1 -x <host-ip> +short          # -> dc1.example.internal.
 ```
 
 `dig` comes from the `bind9-dnsutils` package on Debian/Ubuntu or `bind-utils`

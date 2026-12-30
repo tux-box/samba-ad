@@ -259,9 +259,10 @@ The project runs as a systemd service named `samba-ad`.
    which runs Samba, the web console, the backup scheduler and the one-shot
    `scripts/ensure-dns.sh` check. The check uses `DC_HOSTNAME` and `DOMAIN`
    from `.env` and the host IP, waits up to 180 seconds for Samba AD DNS, then
-   adds or updates `<DC_HOSTNAME>` A `<host-ip>` in the AD zone. Failed
-   attempts are retried by supervisord (log:
-   `/var/log/samba-ad-dns-record.log`).
+   adds or updates `<DC_HOSTNAME>` A `<host-ip>` in the AD zone. It also
+   creates the reverse lookup zone for the host IP and adds or corrects the
+   PTR record `<host-ip>` -> `<DC_HOSTNAME>.<DOMAIN>`. Failed attempts are
+   retried by supervisord (log: `/var/log/samba-ad-dns-record.log`).
 6. Runs `scripts/firewall.sh` to open the DC ports in the host firewall
    (firewalld or ufw). The web console port comes from `WEB_PORT` in `.env`;
    the AD ports are fixed by Samba. Then waits for the console and the DC and
@@ -333,6 +334,7 @@ getent hosts dc1.example.internal      # -> <host-ip>  dc1.example.internal dc1
 hostname -f                            # -> dc1.example.internal
 dig @127.0.0.1 dc1.example.internal A +short
 dig @127.0.0.1 _ldap._tcp.example.internal SRV +short
+dig @127.0.0.1 -x <host-ip> +short          # -> dc1.example.internal.
 ```
 
 **If DNS stops working after a reboot, update or network change**, another
@@ -719,8 +721,15 @@ When the service starts, `scripts/ensure-dns.sh` runs from supervisord. It
 uses `DC_HOSTNAME` and `DOMAIN` from `.env` and the host IP, waits up to 180
 seconds for Samba's directory and DNS services, finds the AD zone for `DOMAIN`,
 then adds or updates the host A record (`<DC_HOSTNAME>` A `<host-ip>`). It also
-removes stale A records for the same name. A failed attempt is retried by
-supervisord. The result is in `/var/log/samba-ad-dns-record.log`.
+removes stale A records for the same name.
+
+For reverse DNS, the script finds or creates the reverse lookup zone for the
+host IP (for example `1.181.10.in-addr.arpa` for `10.181.1.219/24`) and adds
+the PTR record `<host-ip>` -> `<DC_HOSTNAME>.<DOMAIN>`. If the host IP already
+has a wrong PTR record (for example a `localdomain` name from DHCP), the
+script replaces it. A failed attempt is retried by supervisord. The result is
+in `/var/log/samba-ad-dns-record.log`. You can also create or inspect reverse
+zones and PTR records on this page.
 
 The DNS page has a zone list on the left and the selected zone's records on the
 right. Above the records is the DNS forwarder setting.
