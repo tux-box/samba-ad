@@ -27,6 +27,7 @@ RUNTIME_ENV_FILE="$RUNTIME_ENV_DIR/samba-ad.env"
 PROJECT_ENV="$PROJECT_DIR/.env"
 GENERATED_ADMIN_PASSWORD=""
 CREATED_ENV=false
+FIREWALL_STATUS=""
 
 # ---------------------------------------------------------------------------
 # 1. Configuration file (project .env), runtime copy in /etc/samba-ad
@@ -182,6 +183,19 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# 5b. Open the DC ports in the host firewall (firewalld or ufw)
+# ---------------------------------------------------------------------------
+set +e
+bash "$PROJECT_DIR/scripts/firewall.sh"
+FIREWALL_RC=$?
+set -e
+case "$FIREWALL_RC" in
+    0) FIREWALL_STATUS="AD ports opened automatically" ;;
+    2) FIREWALL_STATUS="no active firewalld or ufw; open the ports yourself (see HOW-TO-USE.md)" ;;
+    *) FIREWALL_STATUS="automatic setup failed; open the ports yourself (see HOW-TO-USE.md)" ;;
+esac
+
+# ---------------------------------------------------------------------------
 # 6. Wait for the web console and the DC, then print the summary
 # ---------------------------------------------------------------------------
 READY=false
@@ -215,9 +229,11 @@ if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
     log "Manage:      systemctl status|restart|stop samba-ad"
 fi
 if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-    log "Firewall:    firewalld is active. Open the AD ports before clients connect (see HOW-TO-USE.md, Firewall configuration)."
+    log "Firewall:    $FIREWALL_STATUS"
+elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+    log "Firewall:    $FIREWALL_STATUS"
 fi
-log "Logs:        /var/log/samba/samba-process.log, /var/log/web.log, /var/log/samba-ad-backup-scheduler.log"
+log "Logs:        /var/log/samba/samba-process.log, /var/log/web.log, /var/log/samba-ad-backup-scheduler.log, /var/log/samba-ad-dns-record.log"
 log "Uninstall:   sudo bash $PROJECT_DIR/scripts/uninstall.sh   (keeps domain data)"
 log "=========================================================="
 if [[ "$CREATED_ENV" == true ]]; then

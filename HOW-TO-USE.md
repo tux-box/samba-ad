@@ -223,8 +223,8 @@ The project runs as a systemd service named `samba-ad`.
    `Status: running (Samba AD DC and web console are ready)`.
 5. Open `http://<host-ip>:8080/` (or `http://127.0.0.1:8080/` on the host)
    and sign in as `Administrator` (see [Sign in](#1-sign-in)).
-6. Allow the AD ports on the host firewall so clients can join: see
-   [Firewall configuration](#firewall-configuration).
+6. Opens the DC ports on the host firewall automatically when firewalld or ufw
+   is active (see [Firewall configuration](#firewall-configuration)).
 
 **What the installer does to the host**
 
@@ -247,9 +247,12 @@ The project runs as a systemd service named `samba-ad`.
    `search <domain>`, installs `/etc/krb5.conf` and creates the `svc-web`
    service account.
 5. Writes and starts the systemd service `samba-ad`. It runs `supervisord`,
-   which runs Samba, the web console and the backup scheduler.
-6. Waits for the console and the DC, prints the summary, and reminds you to
-   open the firewalld ports when firewalld is active.
+   which runs Samba, the web console, the backup scheduler and a one-shot check
+   that adds the host A record to AD DNS when it is missing.
+6. Runs `scripts/firewall.sh` to open the DC ports in the host firewall
+   (firewalld or ufw). The web console port comes from `WEB_PORT` in `.env`;
+   the AD ports are fixed by Samba. Then waits for the console and the DC and
+   prints the summary.
 
 The old files are saved as `/etc/hosts.samba-ad.bak`,
 `/etc/resolv.conf.samba-ad.bak` and `/etc/samba/smb.conf.samba-ad.bak`. The
@@ -276,7 +279,7 @@ sudo bash scripts/uninstall.sh --purge            # remove the service and all d
   and UDP), 636 (LDAPS), 3268 and 3269 (Global Catalog) and 8080 (web
   console, or `WEB_PORT`). The host has no port mapping. See [Ports](#ports).
 - Logs: `/var/log/samba/samba-process.log`, `/var/log/web.log`,
-  `/var/log/samba-ad-backup-scheduler.log`.
+  `/var/log/samba-ad-backup-scheduler.log`, `/var/log/samba-ad-dns-record.log`.
 - Re-running `sudo bash scripts/install.sh` is safe. It does not create a new
   domain when the existing domain is complete. It re-applies settings and
   restarts the service.
@@ -490,6 +493,11 @@ minutes of the DC.
 
 ### Direct install firewall
 
+`scripts/install.sh` opens these ports automatically when firewalld or ufw is
+active. The web console port comes from `WEB_PORT` in `.env`; the AD ports are
+fixed by Samba. To apply the rules again without a full reinstall, run
+`sudo bash scripts/firewall.sh`. The manual commands below do the same thing.
+
 With ufw (Debian/Ubuntu):
 
 ```sh
@@ -498,8 +506,9 @@ sudo ufw allow 53/udp
 sudo ufw allow 88/tcp
 sudo ufw allow 88/udp
 sudo ufw allow 135/tcp
-sudo ufw allow 137:139/tcp
-sudo ufw allow 137:139/udp
+sudo ufw allow 139/tcp
+sudo ufw allow 137/udp
+sudo ufw allow 138/udp
 sudo ufw allow 389/tcp
 sudo ufw allow 389/udp
 sudo ufw allow 445/tcp
@@ -686,6 +695,10 @@ Users, groups and computers can be placed in OUs when you create them, or moved
 there with **Move**.
 
 ## 7. DNS
+
+When the service starts, `scripts/ensure-dns.sh` checks that the host A record
+(`<DC_HOSTNAME>` in the domain zone) exists and adds it when it is missing
+(log: `/var/log/samba-ad-dns-record.log`).
 
 The DNS page has a zone list on the left and the selected zone's records on the
 right. Above the records is the DNS forwarder setting.

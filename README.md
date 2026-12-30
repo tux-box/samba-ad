@@ -333,9 +333,12 @@ Fedora 44 (Samba 4.24).
    `SAMBA_AD_ENV=/etc/samba-ad/samba-ad.env`. The unit is enabled and started
    (or restarted on a re-run). Without systemd the script starts `supervisord`
    in the background and continues.
-6. Waits for the web console and the DC, then prints the URL, the
-   Administrator password, the log paths and, when firewalld is active, a
-   reminder to open the AD ports.
+6. Runs `scripts/firewall.sh` to open the DC ports in the host firewall when
+   firewalld (Fedora Server) or ufw (Debian/Ubuntu) is active. The script
+   reads `WEB_PORT` from `.env` for the web console port; the AD ports are
+   fixed by Samba (see [Ports](#ports)).
+7. Waits for the web console and the DC, then prints the URL, the
+   Administrator password and the log paths.
 
 ### Commands
 
@@ -349,7 +352,7 @@ systemctl restart samba-ad
 journalctl -u samba-ad -n 50
 
 # Logs
-tail -f /var/log/web.log /var/log/samba/samba-process.log /var/log/samba-ad-backup-scheduler.log
+tail -f /var/log/web.log /var/log/samba/samba-process.log /var/log/samba-ad-backup-scheduler.log /var/log/samba-ad-dns-record.log
 
 # Supervisord view (Samba, web console, backup scheduler)
 supervisorctl -c "$PWD/supervisord.conf" status
@@ -395,7 +398,7 @@ sudo bash scripts/uninstall.sh --purge            # remove the service and all d
   and UDP), 636 (LDAPS), 3268 and 3269 (Global Catalog) and 8080 (web
   console). The host has no port mapping. See [Ports](#ports).
 - Logs: `/var/log/samba/samba-process.log`, `/var/log/web.log`,
-  `/var/log/samba-ad-backup-scheduler.log`.
+  `/var/log/samba-ad-backup-scheduler.log`, `/var/log/samba-ad-dns-record.log`.
 - A direct install uses the host's real IP address in AD DNS. Clients on your
   network can use the host as their DNS server and join the domain directly.
   Allow the AD ports in the host firewall: see
@@ -510,7 +513,10 @@ ports and must use it as their DNS server.
 The DC uses the host's IP address (`detect_ip` uses the source address of the
 default route). Point client DNS at this host and open the AD ports in the host
 firewall. Domain join, Kerberos, LDAP, SMB and DNS then work like any other
-domain controller. DNS records publish the host IP automatically.
+domain controller. DNS records publish the host IP automatically. When the
+service starts, `scripts/ensure-dns.sh` checks that the host A record
+(`<DC_HOSTNAME>` in the domain zone) exists and adds it when it is missing.
+The result is in `/var/log/samba-ad-dns-record.log`.
 
 See [Firewall configuration](#firewall-configuration) and
 [Host DNS resolver configuration](#host-dns-resolver-configuration).
@@ -633,6 +639,12 @@ Clients also need accurate time (NTP) for Kerberos: keep client clocks within
 
 ### Direct install firewall
 
+`scripts/install.sh` opens these ports automatically when firewalld or ufw is
+active (it also runs again on each install and restarts the firewall when
+needed). The web console port comes from `WEB_PORT` in `.env`; the AD ports are
+fixed by Samba. To apply the rules again without a full reinstall, run
+`sudo bash scripts/firewall.sh`. The manual commands below do the same thing.
+
 On Debian/Ubuntu with ufw:
 
 ```sh
@@ -641,8 +653,9 @@ sudo ufw allow 53/udp
 sudo ufw allow 88/tcp
 sudo ufw allow 88/udp
 sudo ufw allow 135/tcp
-sudo ufw allow 137:139/tcp
-sudo ufw allow 137:139/udp
+sudo ufw allow 139/tcp
+sudo ufw allow 137/udp
+sudo ufw allow 138/udp
 sudo ufw allow 389/tcp
 sudo ufw allow 389/udp
 sudo ufw allow 445/tcp
@@ -973,7 +986,7 @@ docker compose restart samba-ad          # restart everything (data is kept)
 
 - Web console logs: **System -> Logs** (source `Web console`), or `/var/log/web.log` in the container.
 - Samba logs: **System -> Logs** (source `Samba AD DC`), or `/var/log/samba/samba-process.log`.
-- Backup scheduler log: `/var/log/samba-ad-backup-scheduler.log`.
+- Backup scheduler log: `/var/log/samba-ad-backup-scheduler.log`. Host DNS record check: `/var/log/samba-ad-dns-record.log`.
 - Restarting Samba from the console applies DNS forwarder changes; share changes reload without restart.
 - Updating the image: `git pull`, then `docker compose up -d --build` (volumes and domain are kept).
 - Complete reset: `docker compose down -v`, then `docker compose up -d --build` provisions a new domain.
@@ -988,7 +1001,8 @@ sudo podman-compose restart samba-ad     # restart everything (data is kept)
 ```
 
 - Logs inside the container use the same paths as Docker: `/var/log/web.log`,
-  `/var/log/samba/samba-process.log`, `/var/log/samba-ad-backup-scheduler.log`.
+  `/var/log/samba/samba-process.log`, `/var/log/samba-ad-backup-scheduler.log`,
+  `/var/log/samba-ad-dns-record.log`.
 - Updating the image: `git pull`, then `sudo podman-compose up -d --build`
   (volumes and domain are kept).
 - Complete reset: `sudo podman-compose down -v`, then
