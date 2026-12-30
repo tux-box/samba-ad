@@ -42,4 +42,4 @@ else
     log "Domain data is kept. Run with --purge to delete it."
 fi
 
-log "Uninstall complete. Host name, /etc/hosts, /etc/resolv.conf, systemd-resolved and NetworkManager changes stay until you revert them by hand (backups: /etc/hosts.samba-ad.bak, /etc/resolv.conf.samba-ad.bak, /etc/samba/smb.conf.samba-ad.bak; drop-ins: /etc/systemd/resolved.conf.d/90-samba-ad.conf, /etc/NetworkManager/conf.d/90-samba-ad.conf)."
+log "Uninstall complete. Host name, /etc/hosts, /etc/resolv.conf, IPv6 (sysctl), systemd-resolved and NetworkManager changes stay until you revert them by hand (backups: /etc/hosts.samba-ad.bak, /etc/resolv.conf.samba-ad.bak, /etc/samba/smb.conf.samba-ad.bak; drop-ins: /etc/sysctl.d/90-samba-ad.conf, /etc/systemd/resolved.conf.d/90-samba-ad.conf, /etc/NetworkManager/conf.d/90-samba-ad.conf)."

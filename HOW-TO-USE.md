@@ -203,6 +203,9 @@ The project runs as a systemd service named `samba-ad`.
   and 8080 (`WEB_PORT`), and these UDP ports: 53, 88 and 464. The DC also uses
   TCP 135, 137-139, 464, 3268, 3269 and UDP 389, 137-138. See [Ports](#ports).
 - Internet access on the first install to download packages.
+- The installer disables IPv6 by default (`DISABLE_IPV6=true` in `.env`). Set
+  `DISABLE_IPV6=false` to keep IPv6. It frees port 53 from the host resolver
+  and detects the primary network interface automatically.
 
 **Steps**
 
@@ -210,7 +213,7 @@ The project runs as a systemd service named `samba-ad`.
    a terminal in that folder.
 2. Optional: edit `.env` (copy it from `.env.example` first) to set `DOMAIN`,
    `REALM`, `NETBIOS`, `DC_HOSTNAME`, `ADMIN_PASSWORD`, `DNS_FORWARDER`,
-   `WEB_PORT` and `WEB_BIND`. If `.env` does not exist, the installer creates
+   `WEB_PORT`, `WEB_BIND` and `DISABLE_IPV6`. If `.env` does not exist, the installer creates
    it and generates a random Administrator password.
 3. Run the installer as root:
 
@@ -233,22 +236,32 @@ The project runs as a systemd service named `samba-ad`.
    `ADMIN_PASSWORD` is empty.
 2. Installs packages with `scripts/install-deps.sh`: `apt-get` on Debian/Ubuntu
    or `dnf` on Fedora (Samba AD DC, tools, supervisor, Python environment).
-3. Prepares the host: stops and disables the distribution Samba services
-   (`smbd`, `nmbd`, `winbind`, `samba-ad-dc`; on Fedora `smb`, `nmb`, `samba`,
-   `samba-bgqd`) and `systemd-resolved`. If `systemd-resolved` cannot be
-   stopped, its stub listener on port 53 is disabled (`DNSStubListener=no`).
-   On Fedora Server, writes `/etc/NetworkManager/conf.d/90-samba-ad.conf`
-   (`dns=none`) and reloads NetworkManager. Then checks the free TCP ports (53,
-   88, 389, 445, 636, `WEB_PORT`) and UDP ports (53, 88, 464).
-4. Provisions the domain on the first run and applies the `smb.conf` settings.
-   Sets the host name to `DC_HOSTNAME`, adds
-   `<host-ip> <DC_HOSTNAME>.<DOMAIN> <DC_HOSTNAME>` to `/etc/hosts`, writes
-   `/etc/resolv.conf` with `nameserver 127.0.0.1`, `nameserver <host-ip>` and
-   `search <domain>`, installs `/etc/krb5.conf` and creates the `svc-web`
-   service account.
+   Packages are installed before any DNS change, so downloads use the normal
+   host resolver.
+3. Runs `scripts/prepare-host.sh` (direct install only): stops and disables
+   the distribution Samba services (`smbd`, `nmbd`, `winbind`, `samba-ad-dc`;
+   on Fedora `smb`, `nmb`, `samba`, `samba-bgqd`); disables IPv6 by default
+   (`DISABLE_IPV6=true`) with `/etc/sysctl.d/90-samba-ad.conf`; stops and
+   disables `systemd-resolved` (if it cannot be stopped, sets
+   `DNSStubListener=no`); on Fedora Server writes
+   `/etc/NetworkManager/conf.d/90-samba-ad.conf` (`dns=none`) and reloads
+   NetworkManager; then checks the free TCP ports (53, 88, 389, 445, 636,
+   `WEB_PORT`) and UDP ports (53, 88, 464). The error names the program that
+   holds a busy port.
+4. Runs `scripts/provision.sh`: detects the host IP and the primary network
+   interface (`ens18`, `enp1s0` or another name, not hardcoded `eth0`) and
+   sets `interfaces = lo <interface>`. On the first run it sets the host name
+   to `DC_HOSTNAME`, adds `<host-ip> <DC_HOSTNAME>.<DOMAIN> <DC_HOSTNAME>` to
+   `/etc/hosts`, writes `/etc/resolv.conf` with `nameserver 127.0.0.1`,
+   `nameserver <host-ip>` and `search <domain>`, installs `/etc/krb5.conf` and
+   creates the `svc-web` service account.
 5. Writes and starts the systemd service `samba-ad`. It runs `supervisord`,
-   which runs Samba, the web console, the backup scheduler and a one-shot check
-   that adds the host A record to AD DNS when it is missing.
+   which runs Samba, the web console, the backup scheduler and the one-shot
+   `scripts/ensure-dns.sh` check. The check uses `DC_HOSTNAME` and `DOMAIN`
+   from `.env` and the host IP, waits up to 180 seconds for Samba AD DNS, then
+   adds or updates `<DC_HOSTNAME>` A `<host-ip>` in the AD zone. Failed
+   attempts are retried by supervisord (log:
+   `/var/log/samba-ad-dns-record.log`).
 6. Runs `scripts/firewall.sh` to open the DC ports in the host firewall
    (firewalld or ufw). The web console port comes from `WEB_PORT` in `.env`;
    the AD ports are fixed by Samba. Then waits for the console and the DC and
@@ -256,7 +269,9 @@ The project runs as a systemd service named `samba-ad`.
 
 The old files are saved as `/etc/hosts.samba-ad.bak`,
 `/etc/resolv.conf.samba-ad.bak` and `/etc/samba/smb.conf.samba-ad.bak`. The
-NetworkManager drop-in is `/etc/NetworkManager/conf.d/90-samba-ad.conf`.
+drop-ins are `/etc/sysctl.d/90-samba-ad.conf`,
+`/etc/systemd/resolved.conf.d/90-samba-ad.conf` and
+`/etc/NetworkManager/conf.d/90-samba-ad.conf`.
 
 **Use the direct install**
 
@@ -294,12 +309,14 @@ port 53. Names outside the domain go to `DNS_FORWARDER`.
 
 ### Direct install
 
-The installer already does this for you: it stops and disables
+The installer already does this for you. After all packages are installed,
+`scripts/prepare-host.sh` disables IPv6 by default (`DISABLE_IPV6=true` in
+`.env`, drop-in `/etc/sysctl.d/90-samba-ad.conf`), stops and disables
 `systemd-resolved` (if it cannot be stopped, it sets `DNSStubListener=no` in
 `/etc/systemd/resolved.conf.d/90-samba-ad.conf`), stops NetworkManager from
 rewriting `/etc/resolv.conf` on Fedora with
-`/etc/NetworkManager/conf.d/90-samba-ad.conf` (`dns=none`), and writes
-`/etc/resolv.conf` as a regular file:
+`/etc/NetworkManager/conf.d/90-samba-ad.conf` (`dns=none`), and
+`scripts/provision.sh` writes `/etc/resolv.conf` as a regular file:
 
 ```
 nameserver 127.0.0.1
@@ -380,6 +397,8 @@ again so the installer writes `/etc/resolv.conf` directly.
 ```sh
 sudo rm -f /etc/NetworkManager/conf.d/90-samba-ad.conf
 sudo rm -f /etc/systemd/resolved.conf.d/90-samba-ad.conf
+sudo rm -f /etc/sysctl.d/90-samba-ad.conf
+sudo sysctl -w net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6=0 net.ipv6.conf.lo.disable_ipv6=0
 sudo systemctl enable --now systemd-resolved
 sudo cp /etc/hosts.samba-ad.bak /etc/hosts
 sudo rm -f /etc/resolv.conf
@@ -696,9 +715,12 @@ there with **Move**.
 
 ## 7. DNS
 
-When the service starts, `scripts/ensure-dns.sh` checks that the host A record
-(`<DC_HOSTNAME>` in the domain zone) exists and adds it when it is missing
-(log: `/var/log/samba-ad-dns-record.log`).
+When the service starts, `scripts/ensure-dns.sh` runs from supervisord. It
+uses `DC_HOSTNAME` and `DOMAIN` from `.env` and the host IP, waits up to 180
+seconds for Samba's directory and DNS services, finds the AD zone for `DOMAIN`,
+then adds or updates the host A record (`<DC_HOSTNAME>` A `<host-ip>`). It also
+removes stale A records for the same name. A failed attempt is retried by
+supervisord. The result is in `/var/log/samba-ad-dns-record.log`.
 
 The DNS page has a zone list on the left and the selected zone's records on the
 right. Above the records is the DNS forwarder setting.
@@ -942,7 +964,7 @@ systemctl status samba-ad
 | Podman: permission errors, or DNS/Samba does not start | Run Podman as root (`sudo podman-compose ...`). Rootless Podman is not supported: Samba needs `CAP_SYS_ADMIN` to write sysvol NT ACLs and writes to system data paths |
 | Container unhealthy but web works | Healthcheck also runs `samba-tool domain info 127.0.0.1`; check Samba logs in **System -> Logs** |
 | Direct install: service does not start | `systemctl status samba-ad`, `journalctl -u samba-ad -n 100`, and the logs in `/var/log/samba/samba-process.log` and `/var/log/web.log`. The install log names the failed step |
-| Direct install: port already in use | Stop the program that uses TCP port 53, 88, 389, 445, 636 or `WEB_PORT` (or UDP port 53, 88, 464), or change `WEB_PORT` in `.env`, then run `sudo bash scripts/install.sh` again. The installer checks these ports; keep the other DC ports in [Ports](#ports) free too. Port 53 is often held by `systemd-resolved`, `dnsmasq` or another DNS server: stop and disable it. The installer stops `systemd-resolved` automatically |
+| Direct install: port already in use | Stop the program that uses TCP port 53, 88, 389, 445, 636 or `WEB_PORT` (or UDP port 53, 88, 464), or change `WEB_PORT` in `.env`, then run `sudo bash scripts/install.sh` again. The error names the program that holds the busy port. Keep the other DC ports in [Ports](#ports) free too. Port 53 is often held by `systemd-resolved`, `dnsmasq` or another DNS server: stop and disable it. `scripts/prepare-host.sh` stops `systemd-resolved` automatically |
 | Direct install: DNS stops after a reboot or update | The host resolver was taken back (for example `systemd-resolved` is active again, `/etc/resolv.conf` is a symlink, or on Fedora NetworkManager rewrote it because `/etc/NetworkManager/conf.d/90-samba-ad.conf` is missing). See [Host DNS resolver configuration](#host-dns-resolver-configuration) and apply the fix commands |
 | Direct install: `dig @127.0.0.1 dc1.example.internal` fails | Check that Samba is running (`systemctl status samba-ad`), and that `/etc/resolv.conf` has `nameserver 127.0.0.1`. Check the Samba log in **System -> Logs** |
 | Clients cannot reach the DC | Open the AD ports on the DC host firewall (53, 88, 135, 389, 445, 464, 636 and others you need; see [Firewall configuration](#firewall-configuration)). From the client test `nslookup dc1.example.internal <dc-ip>` and `nc -vz <dc-ip> 445` |

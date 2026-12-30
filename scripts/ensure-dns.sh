@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
 # Make sure the DC host name has an A record in the AD DNS zone.
-# Samba normally registers the record when the DC starts. This one-shot check
-# runs from supervisord after Samba starts (Docker, Podman and direct install),
-# waits for Samba, and adds or corrects the record when it is missing.
+# Started as a one-shot program by supervisord after Samba starts (Docker,
+# Podman and direct install). It uses DC_HOSTNAME, DOMAIN and the host IP
+# (detect_ip on a host, the container IP in Docker/Podman), waits for Samba's
+# directory and DNS services, and reliably adds or updates:
+#
+#   <DC_HOSTNAME>.<DOMAIN>  A  <IP>
+#
+# Exit codes: 0 = record is present (added, updated or already correct),
+#             1 = could not check or add the record (supervisord retries).
 set -Eeuo pipefail
 
 LOG_TAG="dnsrecord"
@@ -13,56 +19,142 @@ load_env
 
 : "${DOMAIN:?DOMAIN is required (for example example.internal)}"
 DC_HOSTNAME="${DC_HOSTNAME:-$(hostname -s 2>/dev/null || hostname)}"
+FQDN="${DC_HOSTNAME}.${DOMAIN}"
+MODE="host"
+if is_container; then MODE="container"; fi
+
 IP="$(detect_ip "$DNS_FORWARDER")"
 if [[ -z "$IP" ]]; then
-    log "Could not determine the IP address of this machine. DNS host record not checked."
+    log "Could not determine the IP address of this machine. DNS host record for $FQDN was not checked."
     exit 1
 fi
 
-# Wait for Samba to answer directory queries (up to 2 minutes).
+log "Checking host record $FQDN A $IP (mode: $MODE)..."
+
+# Credentials for DNS RPC calls: the svc-web service account (Domain Admins),
+# with the Administrator password as fallback.
+DNS_USERS=()
+DNS_PASSES=()
+CREDS_FILE="$WEB_DATA_DIR/svc-web.json"
+if [[ -s "$CREDS_FILE" ]]; then
+    DNS_USER="$(python3 - "$CREDS_FILE" username 2>/dev/null <<'PY' || true
+import json, sys
+print(json.load(open(sys.argv[1])).get(sys.argv[2], ""))
+PY
+)"
+    DNS_PASS="$(python3 - "$CREDS_FILE" password 2>/dev/null <<'PY' || true
+import json, sys
+print(json.load(open(sys.argv[1])).get(sys.argv[2], ""))
+PY
+)"
+    if [[ -n "$DNS_USER" && -n "$DNS_PASS" ]]; then
+        DNS_USERS+=("$DNS_USER")
+        DNS_PASSES+=("$DNS_PASS")
+    fi
+fi
+if [[ -n "${ADMIN_PASSWORD:-}" ]]; then
+    DNS_USERS+=("Administrator")
+    DNS_PASSES+=("$ADMIN_PASSWORD")
+fi
+if [[ ${#DNS_USERS[@]} -eq 0 ]]; then
+    log "No DNS credentials found ($CREDS_FILE is missing and ADMIN_PASSWORD is empty). Host A record for $FQDN was not checked."
+    exit 1
+fi
+
+# Run a DNS RPC subcommand against the local DC with one credential set.
+# Usage: dns_cmd <cred-index> <subcommand> [args...]
+dns_cmd() {
+    local idx="$1" sub="$2"
+    shift 2
+    timeout 20 samba-tool dns "$sub" 127.0.0.1 "$@" \
+        -U "${DNS_USERS[$idx]}%${DNS_PASSES[$idx]}"
+}
+
+extract_ips() {
+    sed -n 's/.*A: *\([0-9][0-9.]*\).*/\1/p' | sort -u
+}
+
+# Wait for Samba's directory and DNS RPC, then for DNS to answer on port 53.
+# Samba needs time after start: retry every 2 seconds for up to 3 minutes.
 READY=false
-for _ in $(seq 1 60); do
-    if samba-tool domain info 127.0.0.1 >/dev/null 2>&1; then
-        READY=true
-        break
+ACTIVE_CRED=-1
+ZONE=""
+DEADLINE=$((SECONDS + 180))
+while (( SECONDS < DEADLINE )); do
+    if timeout 10 samba-tool domain info 127.0.0.1 >/dev/null 2>&1; then
+        for idx in "${!DNS_USERS[@]}"; do
+            ZL="$(dns_cmd "$idx" zonelist 2>/dev/null || true)"
+            [[ -n "$ZL" ]] || continue
+            # Pick the zone that matches DOMAIN from .env (case-insensitive).
+            ZONE="$(printf '%s\n' "$ZL" |
+                sed -n 's/^[[:space:]]*[0-9][0-9]*:[[:space:]]*\([^[:space:]]*\).*/\1/p' |
+                awk -v want="${DOMAIN,,}" 'tolower($0) == want {print; exit}')"
+            [[ -n "$ZONE" ]] || ZONE="$DOMAIN"
+            if command -v dig >/dev/null 2>&1; then
+                # Wait until Samba DNS also answers queries on port 53.
+                if ! timeout 5 dig +short +time=1 +tries=1 "@127.0.0.1" "$ZONE" SOA 2>/dev/null | grep -q .; then
+                    continue
+                fi
+            fi
+            ACTIVE_CRED="$idx"
+            READY=true
+            break
+        done
+        [[ "$READY" == true ]] && break
     fi
     sleep 2
 done
 if [[ "$READY" != true ]]; then
-    log "Samba is not ready. Host A record for $DC_HOSTNAME.$DOMAIN was not checked."
+    log "Samba AD DNS did not become ready at 127.0.0.1 within 180 seconds. Host A record for $FQDN was not checked."
     exit 1
 fi
-
-# Use the web console service account (Domain Admins) for DNS RPC calls.
-CREDS_FILE="$WEB_DATA_DIR/svc-web.json"
-if [[ ! -s "$CREDS_FILE" ]]; then
-    log "Missing $CREDS_FILE. Host A record for $DC_HOSTNAME.$DOMAIN was not checked."
-    exit 1
-fi
-DNS_USER="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["username"])' "$CREDS_FILE")"
-DNS_PASS="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["password"])' "$CREDS_FILE")"
 
 # Current A records for the DC host in the domain zone (empty when missing).
-EXISTING="$(samba-tool dns query 127.0.0.1 "$DOMAIN" "$DC_HOSTNAME" A -U "$DNS_USER%$DNS_PASS" 2>/dev/null || true)"
-EXISTING_IPS="$(printf '%s\n' "$EXISTING" | sed -n 's/.*A: *\([0-9][0-9.]*\).*/\1/p' | sort -u)"
+EXISTING_IPS="$(dns_cmd "$ACTIVE_CRED" query "$ZONE" "$DC_HOSTNAME" A 2>/dev/null | extract_ips || true)"
 
 # Remove stale A records for the same name (old IP addresses).
 while IFS= read -r old_ip; do
     [[ -n "$old_ip" && "$old_ip" != "$IP" ]] || continue
-    log "Removing stale host record $DC_HOSTNAME.$DOMAIN A $old_ip..."
-    samba-tool dns delete 127.0.0.1 "$DOMAIN" "$DC_HOSTNAME" A "$old_ip" -U "$DNS_USER%$DNS_PASS" >/dev/null 2>&1 || true
+    log "Removing stale host record $FQDN A $old_ip..."
+    dns_cmd "$ACTIVE_CRED" delete "$ZONE" "$DC_HOSTNAME" A "$old_ip" >/dev/null 2>&1 || true
 done <<< "$EXISTING_IPS"
 
 if printf '%s\n' "$EXISTING_IPS" | grep -Fxq "$IP"; then
-    log "Host record $DC_HOSTNAME.$DOMAIN A $IP is present."
+    log "Host record $FQDN A $IP is present (zone $ZONE)."
     exit 0
 fi
 
-log "Adding host record $DC_HOSTNAME.$DOMAIN A $IP..."
-if samba-tool dns add 127.0.0.1 "$DOMAIN" "$DC_HOSTNAME" A "$IP" -U "$DNS_USER%$DNS_PASS" >/dev/null; then
-    log "Host record $DC_HOSTNAME.$DOMAIN A $IP added."
+# Add the record. Retry: Samba DNS RPC can briefly fail during startup, and a
+# parallel attempt can report "record already exists".
+log "Adding host record $FQDN A $IP (zone $ZONE)..."
+ADDED=false
+ADD_ERR=""
+for _ in 1 2 3 4 5; do
+    if OUT="$(dns_cmd "$ACTIVE_CRED" add "$ZONE" "$DC_HOSTNAME" A "$IP" 2>&1)"; then
+        ADDED=true
+        break
+    fi
+    ADD_ERR="$(printf '%s' "$OUT" | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+    EXISTING_IPS="$(dns_cmd "$ACTIVE_CRED" query "$ZONE" "$DC_HOSTNAME" A 2>/dev/null | extract_ips || true)"
+    if printf '%s\n' "$EXISTING_IPS" | grep -Fxq "$IP"; then
+        ADDED=true
+        break
+    fi
+    sleep 3
+done
+
+if [[ "$ADDED" != true ]]; then
+    log "Could not add the host record $FQDN A $IP (zone $ZONE). Last error: ${ADD_ERR:-unknown}."
+    log "Add it in the web console DNS page: zone $ZONE, name $DC_HOSTNAME, type A, value $IP."
+    exit 1
+fi
+
+# Confirm the record is now returned by Samba DNS.
+FINAL_IPS="$(dns_cmd "$ACTIVE_CRED" query "$ZONE" "$DC_HOSTNAME" A 2>/dev/null | extract_ips || true)"
+if printf '%s\n' "$FINAL_IPS" | grep -Fxq "$IP"; then
+    log "Host record $FQDN A $IP added and verified (zone $ZONE)."
     exit 0
 fi
 
-log "Could not add the host record. Add it in the web console DNS page: zone $DOMAIN, name $DC_HOSTNAME, type A, value $IP."
+log "Added $FQDN A $IP, but a DNS query does not show it yet. Check the Samba log."
 exit 1

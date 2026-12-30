@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Direct install on a Debian, Ubuntu or Fedora host (dedicated domain controller).
 #
-# Steps: create/load .env, install packages, provision the domain, install a
+# Direct-install path (containers use scripts/docker-entrypoint.sh instead):
+# configuration -> install-deps.sh (before any DNS change) -> prepare-host.sh
+# (IPv6 off by default, free port 53, stop host resolvers) -> provision.sh ->
 # systemd service that runs supervisord (Samba + web console + backups).
-# Uses the same scripts as the container image: install-deps.sh,
-# provision.sh, run-samba.sh, run-web.sh, backup-daily.sh.
+# Shares provision.sh, run-samba.sh, run-web.sh and backup-daily.sh with the
+# container image.
 set -Eeuo pipefail
 
 LOG_TAG="install"
@@ -79,53 +81,14 @@ fi
 bash "$PROJECT_DIR/scripts/install-deps.sh"
 
 # ---------------------------------------------------------------------------
-# 3. Host preparation (dedicated domain controller)
+# 3. Host preparation (direct install only)
 # ---------------------------------------------------------------------------
-if [[ "$ALREADY_RUNNING" == false ]]; then
-    if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
-        # The distribution Samba units would hold the AD ports. This project
-        # runs Samba and the web console under its own samba-ad service.
-        # Unit names differ: Debian uses smbd/nmbd/samba-ad-dc, Fedora uses
-        # smb/nmb/samba/samba-bgqd.
-        for unit in smbd nmbd winbind samba-ad-dc smb nmb samba samba-bgqd; do
-            if systemctl list-unit-files --no-legend "$unit.service" 2>/dev/null | grep -q .; then
-                systemctl disable --now "$unit.service" >/dev/null 2>&1 || true
-            fi
-        done
-        # Samba's internal DNS needs port 53. systemd-resolved also uses port 53
-        # and manages /etc/resolv.conf, so stop it on a dedicated DC host.
-        if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
-            log "Stopping systemd-resolved: Samba AD DNS needs port 53 and /etc/resolv.conf."
-            systemctl disable --now systemd-resolved >/dev/null 2>&1 || true
-            if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
-                # It could not be stopped (dependencies). Keep it running but
-                # release port 53.
-                mkdir -p /etc/systemd/resolved.conf.d
-                printf '[Resolve]\nDNSStubListener=no\n' > /etc/systemd/resolved.conf.d/90-samba-ad.conf
-                systemctl restart systemd-resolved >/dev/null 2>&1 || true
-                log "systemd-resolved stayed active. Disabled its stub listener on port 53 (DNSStubListener=no)."
-            fi
-        fi
-        # NetworkManager is the default network manager on Fedora Server and
-        # rewrites /etc/resolv.conf on network changes. Stop it from doing so.
-        if [[ -d /etc/NetworkManager ]]; then
-            mkdir -p /etc/NetworkManager/conf.d
-            printf '[main]\ndns=none\n' > /etc/NetworkManager/conf.d/90-samba-ad.conf
-            log "Configured NetworkManager (dns=none) so it does not rewrite /etc/resolv.conf."
-            systemctl reload NetworkManager >/dev/null 2>&1 || systemctl restart NetworkManager >/dev/null 2>&1 || true
-        fi
-    fi
-    # Fail early on port conflicts from other programs.
-    for port in 53 88 389 445 636 "$WEB_PORT"; do
-        if command -v ss >/dev/null 2>&1 && ss -H -ltn "sport = :$port" 2>/dev/null | grep -q .; then
-            die "TCP port $port is already in use. Stop the program that uses it, or set WEB_PORT in .env for the web console, then run again."
-        fi
-    done
-    for port in 53 88 464; do
-        if command -v ss >/dev/null 2>&1 && ss -H -lun "sport = :$port" 2>/dev/null | grep -q .; then
-            die "UDP port $port is already in use. Stop the program that uses it, then run again."
-        fi
-    done
+# Packages are installed in step 2, before this script stops the host resolver
+# and takes port 53. This script never runs in the container path.
+if [[ "$ALREADY_RUNNING" == true ]]; then
+    bash "$PROJECT_DIR/scripts/prepare-host.sh" --running
+else
+    bash "$PROJECT_DIR/scripts/prepare-host.sh"
 fi
 
 # ---------------------------------------------------------------------------

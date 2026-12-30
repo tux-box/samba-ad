@@ -11,12 +11,19 @@ scripts:
 3. **Direct install** on a Debian, Ubuntu or Fedora host:
    `sudo bash scripts/install.sh`
 
-All paths install the same packages for their distribution, run the same
-provisioning script and start the same services (Samba AD DC, web console,
-backup scheduler) with the same data paths. Only how the services are
-supervised differs: a container uses `scripts/docker-entrypoint.sh` and runs
-`supervisord` as PID 1; a direct install runs the same `supervisord` under a
-systemd service named `samba-ad`.
+There are two install paths that share the scripts:
+
+- **Container path** (Docker and Podman): `Dockerfile` installs packages, then
+  `scripts/docker-entrypoint.sh` runs `scripts/provision.sh` and starts
+  `supervisord` as PID 1. It changes only the container, never the host IPv6
+  or host resolver.
+- **Direct-install path**: `scripts/install.sh` installs packages first, then
+  runs `scripts/prepare-host.sh` (host IPv6 and resolver changes), then
+  `scripts/provision.sh`, and runs the same `supervisord` under a systemd
+  service named `samba-ad`.
+
+Both paths use the same packages, provisioning script, services (Samba AD DC,
+web console, backup scheduler) and data paths.
 
 - Domain controller: Samba 4 (4.17 on Debian 12, 4.24 on Fedora 44), AD domain services, Kerberos KDC, LDAP, SMB, DNS (internal DNS backend)
 - Web console: Flask + gunicorn backend, single-page UI, domain-admin sign-in
@@ -102,15 +109,18 @@ supervisord (container PID 1, or systemd service samba-ad on a direct install)
 
 | Script | Purpose |
 | --- | --- |
-| `scripts/lib.sh` | Shared helpers: project paths, `.env` loading, logging, IP detection, password generation |
-| `scripts/install-deps.sh` | Installs Samba AD DC, tools and the Python virtual environment (`/opt/venv`). Uses `apt-get` on Debian/Ubuntu and `dnf` on Fedora. Used by `Dockerfile` and `scripts/install.sh` |
-| `scripts/provision.sh` | Prepares host name, `/etc/hosts` and DNS resolver; provisions the domain on first run; patches `smb.conf`; installs `krb5.conf`; creates the `svc-web` service account and web secret. Used by `scripts/docker-entrypoint.sh` and `scripts/install.sh` |
+| `scripts/lib.sh` | Shared helpers: project paths, `.env` loading, logging, IP and primary network interface detection, password generation |
+| `scripts/install-deps.sh` | Installs Samba AD DC, tools and the Python virtual environment (`/opt/venv`). Uses `apt-get` on Debian/Ubuntu and `dnf` on Fedora. Used by `Dockerfile` and `scripts/install.sh` (before any DNS change) |
+| `scripts/prepare-host.sh` | Direct install only: stops distribution Samba units, disables IPv6 by default (`DISABLE_IPV6`), stops `systemd-resolved` or frees port 53, stops NetworkManager rewriting `/etc/resolv.conf`, and checks free ports. Not used by the container path |
+| `scripts/provision.sh` | Detects the IP and primary network interface (not hardcoded `eth0`); prepares host name, `/etc/hosts` and DNS resolver; provisions the domain on first run; patches `smb.conf`; installs `krb5.conf`; creates the `svc-web` service account and web secret. Used by `scripts/docker-entrypoint.sh` and `scripts/install.sh` |
+| `scripts/ensure-dns.sh` | One-shot startup check (supervisord program `dnsrecord`): waits for Samba AD DNS, then adds or updates the host A record and removes stale IPs |
+| `scripts/firewall.sh` | Direct install only: opens the DC ports in firewalld or ufw |
 | `scripts/run-samba.sh` | Runs Samba in the foreground. Started by supervisord |
 | `scripts/run-web.sh` | Runs gunicorn for the web console. Started by supervisord |
 | `scripts/backup-daily.sh` | Scheduled online backup loop. Started by supervisord; retries the first backup during startup; stops cleanly when `BACKUP_ENABLED` is not `true` |
 | `scripts/patch-smb-conf.py` | Updates keys in the `[global]` section of `smb.conf` |
-| `scripts/docker-entrypoint.sh` | Container only (Docker and Podman): runs `provision.sh`, then `supervisord` |
-| `scripts/install.sh` | Direct install on a Debian/Ubuntu/Fedora host: configuration, dependencies, provisioning, systemd service `samba-ad`, start and summary |
+| `scripts/docker-entrypoint.sh` | Container path only (Docker and Podman): runs `provision.sh`, then `supervisord` |
+| `scripts/install.sh` | Direct-install path on a Debian/Ubuntu/Fedora host: configuration, dependencies, `prepare-host.sh`, provisioning, systemd service `samba-ad`, firewall, start and summary |
 | `scripts/uninstall.sh` | Removes the direct install (systemd service and supervisord). `--purge` also deletes domain data |
 
 ## Option A: Docker container
@@ -307,22 +317,31 @@ Fedora 44 (Samba 4.24).
    `/etc/samba-ad/samba-ad.env` (mode 600, root only).
 2. Runs `scripts/install-deps.sh`: installs Samba, tools and the Python virtual
    environment from the distribution packages (`apt-get` on Debian/Ubuntu,
-   `dnf` on Fedora).
-3. Prepares the host for a domain controller:
+   `dnf` on Fedora). Packages are installed **before** any DNS or resolver
+   change, so package downloads use the normal host resolver.
+3. Runs `scripts/prepare-host.sh` (direct install only):
    - Stops and disables the distribution Samba units (`smbd`, `nmbd`, `winbind`,
      `samba-ad-dc` on Debian/Ubuntu; `smb`, `nmb`, `samba`, `samba-bgqd` on
-     Fedora) and `systemd-resolved`, because the project runs Samba itself and
-     Samba's DNS needs port 53. If `systemd-resolved` cannot be stopped, its
-     stub listener on port 53 is disabled (`DNSStubListener=no`). This is
-     skipped when the `samba-ad` service is already running.
+     Fedora), because the project runs its own Samba.
+   - Disables IPv6 by default (`DISABLE_IPV6=true` in `.env`) with
+     `/etc/sysctl.d/90-samba-ad.conf`. The setting persists across reboots. Set
+     `DISABLE_IPV6=false` in `.env` to keep IPv6.
+   - Stops and disables `systemd-resolved` so Samba AD DNS can use port 53 and
+     `/etc/resolv.conf`. If `systemd-resolved` cannot be stopped, its stub
+     listener on port 53 is disabled (`DNSStubListener=no` in
+     `/etc/systemd/resolved.conf.d/90-samba-ad.conf`).
    - On hosts with NetworkManager (Fedora Server), writes
      `/etc/NetworkManager/conf.d/90-samba-ad.conf` (`dns=none`) so
      NetworkManager does not rewrite `/etc/resolv.conf`.
    - Checks that TCP ports 53, 88, 389, 445, 636 and `WEB_PORT` (8080) are free,
-     and that UDP ports 53, 88 and 464 are free. The DC also uses TCP 135,
-     137-139, 464, 3268, 3269 and UDP 389, 137-138; keep these free too (see
-     [Ports](#ports)).
-4. Runs `scripts/provision.sh`. On first run this:
+     and that UDP ports 53, 88 and 464 are free. The error names the program
+     that holds the port. The DC also uses TCP 135, 137-139, 464, 3268, 3269
+     and UDP 389, 137-138; keep these free too (see [Ports](#ports)). The port
+     check is skipped when the `samba-ad` service is already running.
+4. Runs `scripts/provision.sh`. It detects the host IP and the primary network
+   interface (`detect_ip` and `detect_iface`; the name can be `ens18`, `enp1s0`
+   or another name, not only `eth0`) and sets `interfaces = lo <interface>` in
+   `smb.conf`. On first run this:
    - sets the host name to `DC_HOSTNAME` and adds `<IP> <DC_HOSTNAME>.<DOMAIN> <DC_HOSTNAME>` to `/etc/hosts` (backup: `/etc/hosts.samba-ad.bak`),
    - writes `/etc/resolv.conf` with `nameserver 127.0.0.1` (backup: `/etc/resolv.conf.samba-ad.bak`),
    - provisions the domain and applies the `smb.conf` settings,
@@ -331,8 +350,10 @@ Fedora 44 (Samba 4.24).
 5. Writes the systemd unit `/etc/systemd/system/samba-ad.service`. It runs
    `supervisord -n -c <project>/supervisord.conf` with
    `SAMBA_AD_ENV=/etc/samba-ad/samba-ad.env`. The unit is enabled and started
-   (or restarted on a re-run). Without systemd the script starts `supervisord`
-   in the background and continues.
+   (or restarted on a re-run). Supervisord starts Samba, the web console, the
+   backup scheduler and the one-shot `scripts/ensure-dns.sh` check, which waits
+   for Samba AD DNS and adds or updates the host A record. Without systemd the
+   script starts `supervisord` in the background and continues.
 6. Runs `scripts/firewall.sh` to open the DC ports in the host firewall when
    firewalld (Fedora Server) or ufw (Debian/Ubuntu) is active. The script
    reads `WEB_PORT` from `.env` for the web console port; the AD ports are
@@ -424,6 +445,7 @@ files are kept as `*.samba-ad.bak`. Use a dedicated host or VM.
 | `DNS_FORWARDER` | `1.1.1.1` | Upstream DNS server(s) for names outside the domain |
 | `WEB_BIND` | `0.0.0.0` | Listen address of the web console (direct install). Docker uses `0.0.0.0` inside the container |
 | `WEB_PORT` | `8080` | Web console port. Docker: published host port; direct install: listen port |
+| `DISABLE_IPV6` | `true` | Direct install only: disables IPv6 through `/etc/sysctl.d/90-samba-ad.conf`. Set `false` to keep IPv6 |
 | `LDAP_PORT` / `LDAPS_PORT` | `1389` / `1636` | Docker and Podman only: host ports for LDAP / LDAPS |
 | `SMB_PORT` | `1445` | Docker and Podman only: host port for SMB (445 is usually taken on Windows) |
 | `DNS_PORT` | `15353` | Docker and Podman only: host port for DNS (UDP and TCP) |
@@ -488,15 +510,17 @@ which is left in place).
 2. On success it writes `/var/lib/samba/private/.provision-complete`. If a
    previous attempt was interrupted (marker missing), the next start resets the
    partial Samba data and provisions again.
-3. Every start applies the site settings to `smb.conf` (`interfaces`,
-   `bind interfaces only = no`, `dns forwarder`, `ldap server require strong
-   auth = no`, RFC 2307 idmap, logging) and installs the generated `krb5.conf`.
+3. Every start applies the site settings to `smb.conf` (`interfaces = lo
+   <primary-interface>`, detected automatically; `bind interfaces only = no`,
+   `dns forwarder`, `ldap server require strong auth = no`, RFC 2307 idmap,
+   logging) and installs the generated `krb5.conf`.
 4. A service account `svc-web` is created and added to `Domain Admins`. Its
    random password and DN are stored in `/var/lib/samba-web/svc-web.json`
    (`chmod 600`). It is used by the console for LDAP operations,
    `samba-tool dns`, `samba-tool gpo` and backups. Its password is never shown
    in the UI and cannot be changed there.
-5. `supervisord` starts `samba`, `web` and the `backup` scheduler.
+5. `supervisord` starts `samba`, `web`, the `backup` scheduler and the
+   one-shot `dnsrecord` check (`scripts/ensure-dns.sh`).
 
 The web console authenticates users against AD with an LDAP bind and allows
 only members of `Domain Admins` or `Enterprise Admins` (including nested
@@ -511,12 +535,17 @@ ports and must use it as their DNS server.
 ### Direct install
 
 The DC uses the host's IP address (`detect_ip` uses the source address of the
-default route). Point client DNS at this host and open the AD ports in the host
-firewall. Domain join, Kerberos, LDAP, SMB and DNS then work like any other
-domain controller. DNS records publish the host IP automatically. When the
-service starts, `scripts/ensure-dns.sh` checks that the host A record
-(`<DC_HOSTNAME>` in the domain zone) exists and adds it when it is missing.
-The result is in `/var/log/samba-ad-dns-record.log`.
+default route) and Samba is configured with `interfaces = lo
+<primary-interface>` (`detect_iface`; the interface name is detected, not
+hardcoded to `eth0`). Point client DNS at this host and open the AD ports in
+the host firewall. Domain join, Kerberos, LDAP, SMB and DNS then work like any
+other domain controller. DNS records publish the host IP automatically. When
+the service starts, `scripts/ensure-dns.sh` runs from supervisord: it uses
+`DC_HOSTNAME` and `DOMAIN` from `.env` and the host IP, waits up to 180 seconds
+for Samba's directory and DNS services, finds the AD zone for `DOMAIN`, and
+adds or updates `<DC_HOSTNAME>` A `<host-ip>`. It removes stale A records for
+the same name. A failed check is retried by supervisord. The result is in
+`/var/log/samba-ad-dns-record.log`.
 
 See [Firewall configuration](#firewall-configuration) and
 [Host DNS resolver configuration](#host-dns-resolver-configuration).
@@ -721,17 +750,21 @@ on port 53. Samba forwards names outside the domain to `DNS_FORWARDER`.
 
 ### Direct install
 
-`scripts/install.sh` prepares the host on the first install:
+`scripts/install.sh` installs all packages first, then runs
+`scripts/prepare-host.sh`. The container path does not run this script and
+does not change host IPv6 or the host resolver. For a direct install:
 
-1. Stops and disables `systemd-resolved` when it is active.
+1. Disables IPv6 by default (`DISABLE_IPV6=true` in `.env`) with
+   `/etc/sysctl.d/90-samba-ad.conf`. Set `DISABLE_IPV6=false` to keep IPv6.
+2. Stops and disables `systemd-resolved` when it is active.
    `systemd-resolved` listens on 127.0.0.53:53 and would block Samba's DNS
    listener. If it cannot be stopped, the installer writes
    `/etc/systemd/resolved.conf.d/90-samba-ad.conf` (`DNSStubListener=no`) so it
    no longer holds port 53.
-2. When systemd is active and `/etc/NetworkManager` exists (Fedora Server),
+3. When systemd is active and `/etc/NetworkManager` exists (Fedora Server),
    writes `/etc/NetworkManager/conf.d/90-samba-ad.conf` (`dns=none`) and
    reloads NetworkManager so it does not rewrite `/etc/resolv.conf`.
-3. Replaces `/etc/resolv.conf` with a regular file (if it was a link to
+4. Replaces `/etc/resolv.conf` with a regular file (if it was a link to
    systemd-resolved) and writes:
 
    ```
@@ -742,9 +775,9 @@ on port 53. Samba forwards names outside the domain to `DNS_FORWARDER`.
    ```
 
    The old file is saved as `/etc/resolv.conf.samba-ad.bak`.
-4. Adds `<host-ip> <DC_HOSTNAME>.<DOMAIN> <DC_HOSTNAME>` to `/etc/hosts` (old
+5. Adds `<host-ip> <DC_HOSTNAME>.<DOMAIN> <DC_HOSTNAME>` to `/etc/hosts` (old
    file: `/etc/hosts.samba-ad.bak`).
-5. Copies the generated Kerberos configuration to `/etc/krb5.conf`.
+6. Copies the generated Kerberos configuration to `/etc/krb5.conf`.
 
 `scripts/provision.sh` writes the same `resolv.conf` and hosts entries again
 on every service start.

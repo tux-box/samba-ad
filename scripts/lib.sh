@@ -41,8 +41,9 @@ load_env() {
     : "${BACKUP_INTERVAL_HOURS:=24}"
     : "${BACKUP_KEEP:=7}"
     : "${TZ:=UTC}"
+    : "${DISABLE_IPV6:=true}"
     export DNS_FORWARDER DC_HOSTNAME WEB_DATA_DIR WEB_BIND WEB_PORT
-    export BACKUP_ENABLED BACKUP_INTERVAL_HOURS BACKUP_KEEP TZ
+    export BACKUP_ENABLED BACKUP_INTERVAL_HOURS BACKUP_KEEP TZ DISABLE_IPV6
     export SAMBA_AD_PROJECT SAMBA_AD_ENV
 }
 
@@ -64,4 +65,23 @@ detect_ip() {
         awk '{for (i = 1; i <= NF; i++) if ($i == "src") {print $(i + 1); exit}}')"
     [[ -n "$ip" ]] || ip="$(hostname -i 2>/dev/null | awk '{print $1}')"
     printf '%s' "$ip"
+}
+
+# Name of the primary interface (the one that routes to DNS_FORWARDER).
+# Interface names differ (eth0, ens18, enp1s0, ...), so never hardcode one.
+detect_iface() {
+    local target="${1:-${DNS_FORWARDER:-1.1.1.1}}" iface
+    iface="$(ip -4 route get "$target" 2>/dev/null |
+        awk '{for (i = 1; i <= NF; i++) if ($i == "dev") {print $(i + 1); exit}}')"
+    if [[ -z "$iface" ]]; then
+        iface="$(ip -4 route show default 2>/dev/null |
+            awk '{for (i = 1; i <= NF; i++) if ($i == "dev") {print $(i + 1); exit}}')"
+    fi
+    if [[ -z "$iface" ]]; then
+        iface="$(ip -4 -o addr show scope global 2>/dev/null |
+            awk '{print $2; exit}' | cut -d@ -f1)"
+    fi
+    # Fallback for the container network when no route is available.
+    [[ -n "$iface" ]] || iface="eth0"
+    printf '%s' "$iface"
 }

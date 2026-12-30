@@ -30,6 +30,9 @@ chmod 0700 "$WEB_DATA_DIR"
 
 IP="$(detect_ip "$DNS_FORWARDER")"
 [[ -n "$IP" ]] || die "Could not determine the IP address of this machine."
+# Never hardcode eth0: the primary interface can be ens18, enp1s0, ...
+IFACE="$(detect_iface "$DNS_FORWARDER")"
+[[ -n "$IFACE" ]] || die "Could not determine the network interface of this machine."
 
 # Make the DC FQDN resolve locally before provisioning and on every start.
 # Rewrite any existing hosts line that carries the short name so the FQDN is
@@ -71,7 +74,7 @@ if [[ "$(hostname -s 2>/dev/null || hostname)" != "$DC_HOSTNAME" ]]; then
     fi
 fi
 
-log "Mode: $MODE, IP: $IP, host: $FQDN, domain: $NETBIOS, realm: $REALM"
+log "Mode: $MODE, IP: $IP, interface: $IFACE, host: $FQDN, domain: $NETBIOS, realm: $REALM"
 
 # ---------------------------------------------------------------------------
 # 2. First-start provisioning
@@ -102,7 +105,7 @@ if [[ ! -f "$PROVISION_MARKER" ]]; then
         --use-rfc2307 \
         --adminpass="$ADMIN_PASSWORD" \
         --option="dns forwarder=$DNS_FORWARDER" \
-        --option="interfaces=lo eth0" \
+        --option="interfaces=lo $IFACE" \
         --option="bind interfaces only=no" \
         --option="idmap_ldb:use rfc2307=yes" \
         --option="ldap server require strong auth=no" \
@@ -120,7 +123,7 @@ log "Applying smb.conf settings..."
 python3 "$PATCH_SMB" \
     --global "netbios name=${DC_HOSTNAME^^}" \
     --global "dns forwarder=$DNS_FORWARDER" \
-    --global "interfaces=lo eth0" \
+    --global "interfaces=lo $IFACE" \
     --global "bind interfaces only=no" \
     --global "idmap_ldb:use rfc2307=yes" \
     --global "ldap server require strong auth=no" \
