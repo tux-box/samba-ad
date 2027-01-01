@@ -31,15 +31,15 @@ Where to start:
 | Area | Capabilities |
 | --- | --- |
 | Dashboard | Domain summary, functional levels, FSMO roles, service status, backup status |
-| Users | Create, edit profile, reset password, require password change, enable/disable, unlock, move between OUs, add/remove groups, delete |
-| Groups | Create (Global / Domain Local / Universal, security or distribution), edit, add/remove members (users, groups, computers), delete |
-| Computers | Prestage computer accounts, edit, enable/disable, move, delete |
+| Users | RSAT-style tabs (General, Address, Account, Profile, Telephones, Organization, Member Of, Dial-in, Password); create with "cannot change password", "password never expires" or disabled; edit logon hours, logon workstations, account expiry, UAC options (reversible encryption, smart card, delegation, DES, AES 128/256, preauth), manager and direct reports; set primary group; reset password; enable/disable; unlock; move; add/remove groups; delete |
+| Groups | Create (Global / Domain Local / Universal, security or distribution), edit (description, email, notes, managed by), add/remove members (users, groups, computers), manage parent group membership (Member Of), delete |
+| Computers | Prestage computer accounts (with operating system fields), edit general and OS details, managed by, Member Of group membership, delegation (trusted for delegation / sensitive), enable/disable, move, delete |
 | Organizational units | Browse tree, create, rename/move, edit description, delete empty OUs |
 | DNS | List zones, create/delete custom AD-integrated zones, add/delete A, AAAA, CNAME, MX, TXT, SRV, PTR, NS records, change DNS forwarders |
 | Group Policy | List GPOs and their links, create, link (with enforced/disabled options), unlink, delete |
 | File shares | Create, edit and delete SMB shares in `smb.conf` (path, read-only, browseable, allowed users, write list, guest access) and reload Samba without restart |
 | Domain settings | Domain information, password policy (length, history, complexity, ages, lockout), reversible encryption |
-| System | Service status and restart, process logs, online backups (create, list, delete) |
+| System | Service status and restart, process logs, online backups (create, list, delete), web console git update check and in-console update |
 
 ## Verification notes
 
@@ -60,8 +60,9 @@ Where to start:
 Not verified: the systemd unit written by `scripts/install.sh` on a real
 systemd host (Debian or Fedora; the test environment had no systemd), a Fedora
 host with SELinux enforcing, Fedora releases other than 44, in-place restore
-into live data, Windows client domain join, and GPO policy content editing
-(not part of this console).
+into live data, Windows client domain join, GPO policy content editing (not
+part of this console), the new RSAT account options (including the password
+permission ACL) on a live Samba AD host, and the in-console web console update.
 
 ## Architecture
 
@@ -236,6 +237,41 @@ sudo bash scripts/uninstall.sh --purge            # remove the service and all d
 Note on the host: this installs and runs services on the machine and changes
 the host name, `/etc/resolv.conf` and `/etc/hosts`. Backups of the changed
 files are kept as `*.samba-ad.bak`. Use a dedicated host or VM.
+
+## Web console updates
+
+The web console can update only its own files from the Git repository. This
+keeps the web admin portal separate from the Samba AD code base.
+
+- The web process checks the `origin` remote at start and every 15 minutes
+  (`WEB_UPDATE_CHECK_INTERVAL` seconds, default 900). It looks for new commits
+  that change `web/` or `requirements.txt`. Commits that change only `scripts/`
+  or other host files do not trigger a web console update.
+- When new web changes exist, the console shows an **Update** badge on the
+  **System** item and a note on the **Dashboard**. Open **System -> Web console
+  update** to see the new commits and the installed and latest versions.
+- **Check now** runs a fetch immediately. **Update web console**:
+  1. Backs up `web/` and `requirements.txt` to
+     `/var/lib/samba-web/web-backups/web-<timestamp>/` (the last 5 backups are
+     kept).
+  2. Copies only `web/` and `requirements.txt` from the remote branch into the
+     project directory. `scripts/`, `supervisord.conf`, `.env` and the domain
+     data are not changed.
+  3. Installs `requirements.txt` into `/opt/venv` if it changed, checks
+     `web/app.py` syntax, and rolls the files back if a step fails.
+  4. Restarts only the `web` supervisor program. Samba and the domain keep
+     running; the browser reloads the console when it is back.
+- Requirements: the project directory must be a Git checkout with an `origin`
+  remote and the host must reach it. The background check runs `git fetch` as
+  root. The update needs a Domain Admin sign-in.
+- Local uncommitted changes to `web/` or `requirements.txt` block the update.
+  Commit or revert them first.
+- The update does not move the Git commit. It records the applied web commit in
+  `/var/lib/samba-web/update-status.json`. To update the Samba AD code later,
+  run `git pull` and `sudo bash scripts/install.sh`. If Git reports local
+  changes in `web/` or `requirements.txt`, run
+  `git checkout -- web requirements.txt` and pull again; the repository
+  supplies the same files.
 
 ## Configuration (`.env`)
 
@@ -619,7 +655,8 @@ sudo bash scripts/uninstall.sh           # remove the service, keep data
 - Samba logs: **System -> Logs** (source `Samba AD DC`), or `/var/log/samba/samba-process.log`.
 - Backup scheduler log: `/var/log/samba-ad-backup-scheduler.log`. Host DNS record check: `/var/log/samba-ad-dns-record.log`.
 - Restarting Samba from the console applies DNS forwarder changes; share changes reload without restart.
-- Updating the project: `git pull`, then `sudo bash scripts/install.sh` (domain data is kept).
+- Updating the Samba AD code: `git pull`, then `sudo bash scripts/install.sh` (domain data is kept).
+- Updating only the web console: use **System -> Web console update** in the console (see [Web console updates](#web-console-updates)).
 - Complete reset: `sudo bash scripts/uninstall.sh --purge`, then `sudo bash scripts/install.sh` provisions a new domain.
 
 Inside the host shell you can use `samba-tool` directly, for example
@@ -634,6 +671,17 @@ Inside the host shell you can use `samba-tool` directly, for example
   the Windows Group Policy Management Console (RSAT) connected to this DC or on
   SYSVOL.
 - DNS record TTL is not editable; Samba uses its default TTL (900 seconds).
+- RSAT coverage: the console covers the common ADUC property tabs (user General,
+  Address, Account, Profile, Telephones, Organization, Member Of and Dial-in;
+  group General, Members, Member Of and Managed By; computer General, Operating
+  System, Member Of and Delegation). It does not include the RSAT Security (ACL)
+  editor, Published Certificates, Sessions/Remote control tabs, multi-value
+  "Other" phone/web fields, or NPS callback/static route details. Logon hours
+  are shown and stored in UTC.
+- The web console update copies `web/` and `requirements.txt` into the
+  working tree without moving the Git commit. If a later `git pull` reports
+  local changes in those paths, run `git checkout -- web requirements.txt` and
+  pull again; the repository supplies the same files.
 - Changing `Domain Admins` membership can lock you out of the console; the
   built-in Administrator cannot be disabled, deleted, moved, or removed from
   Domain Admins through the console.
@@ -665,6 +713,7 @@ scripts/install.sh        Install on Debian/Ubuntu/Fedora: config, deps, host pr
 scripts/uninstall.sh      Remove the install (optional --purge)
 scripts/diagnostic.sh     Read-only DNS diagnostic
 web/app.py                Flask JSON API (LDAP + samba-tool)
+web/acl.py                System Python helper for the "user cannot change password" ACL
 web/templates/            login.html, index.html
 web/static/               app.js, style.css
 .env.example              Template configuration; copy to .env

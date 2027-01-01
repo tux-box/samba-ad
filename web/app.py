@@ -10,9 +10,12 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import socket
 import subprocess
+import sys
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from functools import wraps
@@ -62,6 +65,39 @@ LDAPI_URL = "ldapi://%2Fvar%2Flib%2Fsamba%2Fprivate%2Fldapi"
 SVC_USERNAME = "svc-web"
 SVC_DN = f"CN={SVC_USERNAME},{USERS_DN}"
 
+PROJECT_DIR = Path(os.environ.get("SAMBA_AD_PROJECT") or Path(__file__).resolve().parent.parent)
+ACL_HELPER = Path(__file__).with_name("acl.py")
+PASSWORD_CHANGE_GUID = "ab721a53-1e2f-11d0-9819-00aa0040529b"
+AD_NEVER_FILETIME = 9223372036854775807
+
+UPDATE_PATHS = ("web", "requirements.txt")
+UPDATE_STATE_FILE = WEB_DATA_DIR / "update-status.json"
+UPDATE_LOCK_FILE = WEB_DATA_DIR / "update.lock"
+UPDATE_BACKUP_DIR = WEB_DATA_DIR / "web-backups"
+try:
+    UPDATE_CHECK_INTERVAL = max(60, int(os.environ.get("WEB_UPDATE_CHECK_INTERVAL") or "900"))
+except ValueError:
+    UPDATE_CHECK_INTERVAL = 900
+
+UAC_ACCOUNTDISABLE = 0x2
+UAC_PASSWD_NOTREQD = 0x20
+UAC_PASSWORD_REVERSIBLE = 0x80
+UAC_DONT_EXPIRE_PASSWORD = 0x10000
+UAC_SMARTCARD_REQUIRED = 0x40000
+UAC_TRUSTED_FOR_DELEGATION = 0x80000
+UAC_NOT_DELEGATED = 0x100000
+UAC_USE_DES_KEY_ONLY = 0x200000
+UAC_DONT_REQ_PREAUTH = 0x400000
+
+USER_ACCOUNT_FLAGS = (
+    ("passwordNeverExpires", UAC_DONT_EXPIRE_PASSWORD),
+    ("reversibleEncryption", UAC_PASSWORD_REVERSIBLE),
+    ("smartcardRequired", UAC_SMARTCARD_REQUIRED),
+    ("sensitiveCannotDelegate", UAC_NOT_DELEGATED),
+    ("useDesKeyOnly", UAC_USE_DES_KEY_ONLY),
+    ("dontReqPreauth", UAC_DONT_REQ_PREAUTH),
+)
+
 SYSTEM_SHARES = {"ipc$", "netlogon", "sysvol", "print$"}
 PROTECTED_USERS = {"administrator", "svc-web", "krbtgt"}
 PROTECTED_GROUPS = {
@@ -92,6 +128,7 @@ DNS_RECORD_TYPES = ["A", "AAAA", "CNAME", "MX", "TXT", "SRV", "PTR", "NS"]
 USER_EDIT_FIELDS = [
     "displayName",
     "givenName",
+    "initials",
     "sn",
     "mail",
     "title",
@@ -102,10 +139,22 @@ USER_EDIT_FIELDS = [
     "company",
     "physicalDeliveryOfficeName",
     "streetAddress",
+    "postOfficeBox",
     "l",
     "st",
     "postalCode",
+    "c",
+    "co",
     "homePhone",
+    "pager",
+    "facsimileTelephoneNumber",
+    "ipPhone",
+    "info",
+    "wWWHomePage",
+    "profilePath",
+    "scriptPath",
+    "homeDirectory",
+    "homeDrive",
 ]
 
 # ---------------------------------------------------------------------------
@@ -214,6 +263,204 @@ def number(value, default=0):
         return default
 
 
+def truthy(value):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes", "on")
+    return bool(value)
+
+
+def _filetime_iso(value):
+    if isinstance(value, str) and value.strip().isdigit():
+        value = int(value.strip())
+    if isinstance(value, (int, float)) and (value <= 0 or value >= AD_NEVER_FILETIME):
+        return None
+    return to_iso(value)
+
+
+def _account_expires_filetime(text):
+    text = str(text).strip()
+    try:
+        day = datetime.strptime(text, "%Y-%m-%d")
+    except ValueError:
+        raise ApiError("Account expiration date must use the format YYYY-MM-DD.")
+    if day.year < 1970:
+        raise ApiError("Account expiration date is too early.")
+    end = day.replace(hour=23, minute=59, second=59, microsecond=0, tzinfo=timezone.utc)
+    seconds = end.timestamp()
+    return str(int((seconds + 11644473600) * 10_000_000))
+
+
+def _filetime_now():
+    return str(int((time.time() + 11644473600) * 10_000_000))
+
+
+def _as_bytes(value):
+    if isinstance(value, bytes):
+        return value
+    if isinstance(value, (bytearray, memoryview)):
+        return bytes(value)
+    if isinstance(value, str):
+        try:
+            return base64.b64decode(value, validate=True)
+        except Exception:
+            return value.encode("latin-1", "ignore")
+    return b""
+
+
+def _logon_hours_json(value):
+    data = _as_bytes(value)
+    if len(data) != 21:
+        return ["1" * 24 for _ in range(7)]
+    days = []
+    for day in range(7):
+        chars = []
+        for hour in range(24):
+            index = day * 24 + hour
+            bit = 1 if data[index // 8] & (1 << (index % 8)) else 0
+            chars.append("1" if bit else "0")
+        days.append("".join(chars))
+    return days
+
+
+def _logon_hours_bytes(days):
+    if not isinstance(days, list) or len(days) != 7:
+        raise ApiError("Logon hours must contain 7 day rows of 24 hours.")
+    out = bytearray(21)
+    any_restricted = False
+    for day, row in enumerate(days):
+        row = str(row)
+        if len(row) != 24 or any(ch not in "01" for ch in row):
+            raise ApiError("Each logon hours row must have 24 characters (0 or 1).")
+        for hour, ch in enumerate(row):
+            if ch == "1":
+                index = day * 24 + hour
+                out[index // 8] |= 1 << (index % 8)
+            else:
+                any_restricted = True
+    if not any_restricted:
+        return None
+    return bytes(out)
+
+
+def _sid_rid(value):
+    if isinstance(value, str):
+        text = value.strip()
+        if text.upper().startswith("S-") and "-" in text:
+            try:
+                return int(text.rsplit("-", 1)[1])
+            except (ValueError, IndexError):
+                return None
+        value = _as_bytes(value)
+    data = _as_bytes(value)
+    if len(data) < 8:
+        return None
+    count = data[1]
+    if len(data) < 8 + count * 4 or count == 0:
+        return None
+    return int.from_bytes(data[8 + (count - 1) * 4:8 + count * 4], "little")
+
+
+def _dial_in_json(entry):
+    if "msNPAllowDialin" not in entry:
+        return "policy"
+    value = first(entry, "msNPAllowDialin")
+    if isinstance(value, bool):
+        return "allow" if value else "deny"
+    text = _as_bytes(value).decode("utf-8", "ignore").strip().lower() if not isinstance(value, str) else value.strip().lower()
+    if text in ("true", "1", "yes"):
+        return "allow"
+    if text in ("false", "0", "no"):
+        return "deny"
+    return "policy"
+
+
+def _apply_account_uac(uac, data):
+    for key, bit in USER_ACCOUNT_FLAGS:
+        if key not in data:
+            continue
+        if truthy(data.get(key)):
+            uac |= bit
+        else:
+            uac &= ~bit
+    return uac
+
+
+def _encryption_types(data, current):
+    if "aes128" not in data and "aes256" not in data:
+        return None
+    value = number(current, 0)
+    if "aes128" in data:
+        value = (value | 0x08) if truthy(data.get("aes128")) else (value & ~0x08)
+    if "aes256" in data:
+        value = (value | 0x10) if truthy(data.get("aes256")) else (value & ~0x10)
+    return value
+
+
+def _normalize_home_drive(value):
+    value = str(value or "").strip()
+    if not value:
+        return ""
+    if not re.match(r"^[A-Za-z]:?$", value):
+        raise ApiError("Home drive must be a single drive letter, for example H:.")
+    return value[0].upper() + ":"
+
+
+def _acl_request(action, dn, cannot_change=None):
+    if not ACL_HELPER.exists():
+        raise ApiError("The password permission helper is not installed.", 500)
+    creds = svc_creds()
+    payload = {
+        "action": action,
+        "dn": dn,
+        "username": creds["username"],
+        "password": creds["password"],
+    }
+    if cannot_change is not None:
+        payload["cannotChange"] = bool(cannot_change)
+    python = "/usr/bin/python3" if Path("/usr/bin/python3").exists() else shutil.which("python3")
+    if not python:
+        raise ApiError("Python 3 is required to change password permissions.", 500)
+    try:
+        proc = subprocess.run(
+            [python, str(ACL_HELPER)],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        raise ApiError("The directory permission command timed out.", 504)
+    except OSError as exc:
+        raise ApiError(f"Could not run the directory permission helper: {exc}", 500)
+    lines = [line for line in (proc.stdout or "").splitlines() if line.strip()]
+    data = None
+    if lines:
+        try:
+            data = json.loads(lines[-1])
+        except ValueError:
+            data = None
+    if not isinstance(data, dict):
+        detail = (proc.stderr or proc.stdout or "").strip()[:300]
+        raise ApiError("Could not read the object security descriptor." + (f" {detail}" if detail else ""), 500)
+    if proc.returncode != 0 or not data.get("ok"):
+        raise ApiError(data.get("error") or "Could not change the password permission.", 400)
+    return data
+
+
+def _validate_managed_by(conn, value):
+    entry = ldap_get(conn, value, ["objectClass", "sAMAccountName", "displayName", "cn"])
+    if not entry:
+        raise ApiError("The selected manager object was not found.", 404)
+    classes = {str(c).lower() for c in as_list(entry, "objectClass")}
+    if not ({"user", "group", "computer"} & classes):
+        raise ApiError("Managed by must be a user, group or computer.")
+    return entry
+
+
 def ldap_error_text(conn, fallback="Directory operation failed."):
     result = getattr(conn, "result", None) or {}
     desc = result.get("description") or ""
@@ -293,6 +540,14 @@ def _close_ldap(_exc):
             conn.unbind()
         except Exception:  # noqa: BLE001
             pass
+
+
+@app.before_request
+def _kick_update_watcher():
+    if request.endpoint == "static":
+        return
+    if not _update_watcher_started:
+        _start_update_watcher()
 
 
 def ldap_search(conn, base, filt, attrs, scope=SUBTREE):
@@ -868,18 +1123,37 @@ USER_LIST_ATTRS = [
     "distinguishedName",
 ]
 
-USER_DETAIL_ATTRS = USER_LIST_ATTRS + [
+USER_DETAIL_ATTRS = list(dict.fromkeys(USER_LIST_ATTRS + USER_EDIT_FIELDS + [
     "mobile",
     "physicalDeliveryOfficeName",
     "streetAddress",
+    "postOfficeBox",
     "l",
     "st",
     "postalCode",
+    "c",
+    "co",
     "homePhone",
+    "pager",
+    "facsimileTelephoneNumber",
+    "ipPhone",
+    "info",
+    "wWWHomePage",
+    "profilePath",
+    "scriptPath",
+    "homeDirectory",
+    "homeDrive",
+    "manager",
+    "userWorkstations",
+    "logonHours",
+    "accountExpires",
+    "msDS-SupportedEncryptionTypes",
+    "msNPAllowDialin",
+    "primaryGroupID",
     "whenCreated",
     "lastLogon",
     "badPwdCount",
-]
+]))
 
 
 def _user_json(entry):
@@ -893,14 +1167,22 @@ def _user_json(entry):
         locked = lockout > 0
     elif isinstance(lockout, str) and lockout.isdigit():
         locked = int(lockout) > 0
+    some_name = first(entry, "sAMAccountName")
     dn = entry["dn"]
     _, parent = split_dn(dn)
+    enc_types = number(first(entry, "msDS-SupportedEncryptionTypes", "0"), 0)
+    must_change = (
+        pwd_last_set == 0
+        or (isinstance(pwd_last_set, datetime) and pwd_last_set.year == 1601)
+        or (isinstance(pwd_last_set, str) and pwd_last_set.strip() == "0")
+    )
     data = {
         "dn": dn,
         "id": enc(dn),
-        "username": first(entry, "sAMAccountName"),
-        "displayName": first(entry, "displayName") or first(entry, "cn") or first(entry, "sAMAccountName"),
+        "username": some_name,
+        "displayName": first(entry, "displayName") or first(entry, "cn") or some_name,
         "firstName": first(entry, "givenName"),
+        "initials": first(entry, "initials"),
         "lastName": first(entry, "sn"),
         "email": first(entry, "mail"),
         "upn": first(entry, "userPrincipalName"),
@@ -912,21 +1194,46 @@ def _user_json(entry):
         "office": first(entry, "physicalDeliveryOfficeName"),
         "mobile": first(entry, "mobile"),
         "streetAddress": first(entry, "streetAddress"),
+        "poBox": first(entry, "postOfficeBox"),
         "city": first(entry, "l"),
         "state": first(entry, "st"),
         "postalCode": first(entry, "postalCode"),
+        "country": first(entry, "c"),
+        "countryName": first(entry, "co"),
         "homePhone": first(entry, "homePhone"),
+        "pager": first(entry, "pager"),
+        "fax": first(entry, "facsimileTelephoneNumber"),
+        "ipPhone": first(entry, "ipPhone"),
+        "notes": first(entry, "info"),
+        "webPage": first(entry, "wWWHomePage"),
+        "profilePath": first(entry, "profilePath"),
+        "scriptPath": first(entry, "scriptPath"),
+        "homeDirectory": first(entry, "homeDirectory"),
+        "homeDrive": first(entry, "homeDrive"),
+        "manager": first(entry, "manager"),
+        "userWorkstations": first(entry, "userWorkstations"),
+        "logonHours": _logon_hours_json(first(entry, "logonHours")),
+        "accountExpires": _filetime_iso(first(entry, "accountExpires")),
+        "dialIn": _dial_in_json(entry),
         "ou": parent,
         "ouId": enc(parent),
-        "enabled": not bool(uac & 2),
+        "enabled": not bool(uac & UAC_ACCOUNTDISABLE),
         "locked": locked,
-        "mustChangePassword": pwd_last_set == 0 or (isinstance(pwd_last_set, datetime) and pwd_last_set.year == 1601),
+        "mustChangePassword": must_change,
+        "passwordNeverExpires": bool(uac & UAC_DONT_EXPIRE_PASSWORD),
+        "reversibleEncryption": bool(uac & UAC_PASSWORD_REVERSIBLE),
+        "smartcardRequired": bool(uac & UAC_SMARTCARD_REQUIRED),
+        "sensitiveCannotDelegate": bool(uac & UAC_NOT_DELEGATED),
+        "useDesKeyOnly": bool(uac & UAC_USE_DES_KEY_ONLY),
+        "dontReqPreauth": bool(uac & UAC_DONT_REQ_PREAUTH),
+        "aes128": bool(enc_types & 0x08),
+        "aes256": bool(enc_types & 0x10),
         "passwordLastSet": to_iso(pwd_last_set),
         "whenCreated": to_iso(first(entry, "whenCreated")),
         "lastLogon": to_iso(first(entry, "lastLogon")),
         "badPwdCount": number(first(entry, "badPwdCount", "0")),
         "uac": uac,
-        "protected": first(entry, "sAMAccountName").lower() in PROTECTED_USERS,
+        "protected": some_name.lower() in PROTECTED_USERS,
     }
     return data
 
@@ -969,28 +1276,38 @@ def api_user_create():
     dn = f"CN={escape_rdn(cn)},{parent}"
     if ldap_get(conn, dn, ["distinguishedName"]):
         raise ApiError("A user or object with that name already exists in the target container.", 409)
+    uac = 512
+    if truthy(data.get("accountDisabled")):
+        uac |= UAC_ACCOUNTDISABLE
+    uac = _apply_account_uac(uac, data)
     attrs = {
         "cn": cn,
         "sAMAccountName": username,
         "userPrincipalName": f"{username}@{REALM}",
         "displayName": display,
-        "userAccountControl": "512",
+        "userAccountControl": str(uac),
     }
     for field in USER_EDIT_FIELDS:
         if field in ("displayName", "givenName", "sn"):
             continue
         value = optional_str(data, field)
+        if field == "homeDrive" and value is not None:
+            value = _normalize_home_drive(value)
         if value:
             attrs[field] = value
     if given:
         attrs["givenName"] = given
     if surname:
         attrs["sn"] = surname
+    if data.get("accountExpires"):
+        attrs["accountExpires"] = _account_expires_filetime(data["accountExpires"])
     ldap_add(conn, dn, ["top", "person", "organizationalPerson", "user"], attrs, "Could not create the user.")
     try:
-        _set_password(conn, dn, password, bool(data.get("mustChange")))
+        _set_password(conn, dn, password, truthy(data.get("mustChange")))
+        if truthy(data.get("cannotChangePassword")):
+            _acl_request("set", dn, True)
     except ApiError:
-        # Roll back a half-created user when the password is rejected.
+        # Roll back a half-created user when the password or permission is rejected.
         try:
             conn.delete(dn)
         except Exception:  # noqa: BLE001
@@ -1008,6 +1325,15 @@ def _set_password(conn, dn, password, must_change=False):
             ldap_fail(conn, "Password was set but the change-at-next-logon flag could not be applied.")
 
 
+def _must_change_flag(entry):
+    pwd_last_set = first(entry, "pwdLastSet")
+    return (
+        pwd_last_set == 0
+        or (isinstance(pwd_last_set, datetime) and pwd_last_set.year == 1601)
+        or (isinstance(pwd_last_set, str) and pwd_last_set.strip() == "0")
+    )
+
+
 @api("/api/users/<user_id>")
 def api_user_detail(user_id):
     dn = dec(user_id)
@@ -1016,32 +1342,107 @@ def api_user_detail(user_id):
     if not entry:
         raise ApiError("User not found.", 404)
     user = _user_json(entry)
+    try:
+        user["cannotChangePassword"] = bool(_acl_request("get", dn).get("cannotChange"))
+        user["cannotChangePasswordError"] = None
+    except ApiError as exc:
+        user["cannotChangePassword"] = False
+        user["cannotChangePasswordError"] = str(exc)
     groups = ldap_search(
         conn,
         BASE_DN,
         f"(&(objectClass=group)(member={escape_filter_chars(dn)}))",
         ["sAMAccountName", "displayName", "distinguishedName"],
     )
-    user["groups"] = [
-        {"dn": group["dn"], "id": enc(group["dn"]), "name": first(group, "displayName") or first(group, "sAMAccountName")}
-        for group in groups
-    ]
     all_groups = ldap_search(
         conn,
         BASE_DN,
         "(objectClass=group)",
-        ["sAMAccountName", "displayName", "groupType", "distinguishedName"],
+        ["sAMAccountName", "displayName", "groupType", "distinguishedName", "objectSid"],
     )
-    member_of = {group["dn"].lower() for group in groups}
+
+    def group_item(group, primary=False):
+        item = {
+            "dn": group["dn"],
+            "id": enc(group["dn"]),
+            "name": first(group, "displayName") or first(group, "sAMAccountName"),
+        }
+        if primary:
+            item["primary"] = True
+        return item
+
+    primary_rid = number(first(entry, "primaryGroupID", "513"), 513)
+    primary_group = None
+    for group in all_groups:
+        if _sid_rid(first(group, "objectSid")) == primary_rid:
+            primary_group = group_item(group, True)
+            break
+    group_list = []
+    seen = set()
+    if primary_group:
+        group_list.append(primary_group)
+        seen.add(primary_group["dn"].lower())
+    for group in groups:
+        item = group_item(group)
+        key = item["dn"].lower()
+        if key in seen:
+            for existing in group_list:
+                if existing["dn"].lower() == key:
+                    existing["primary"] = True
+            continue
+        seen.add(key)
+        group_list.append(item)
+    user["groups"] = group_list
+    user["primaryGroup"] = (
+        {k: v for k, v in primary_group.items() if k != "primary"} if primary_group else None
+    )
     user["availableGroups"] = sorted(
         [
-            {
-                "dn": group["dn"],
-                "id": enc(group["dn"]),
-                "name": first(group, "displayName") or first(group, "sAMAccountName"),
-            }
+            group_item(group)
             for group in all_groups
-            if (number(first(group, "groupType", "0")) & 0x80000000) and group["dn"].lower() not in member_of
+            if (number(first(group, "groupType", "0")) & 0x80000000)
+            and group["dn"].lower() not in seen
+        ],
+        key=lambda item: item["name"].lower(),
+    )
+    manager_dn = first(entry, "manager")
+    manager_name = ""
+    if manager_dn:
+        manager_entry = ldap_get(conn, manager_dn, ["displayName", "cn", "sAMAccountName"])
+        if manager_entry:
+            manager_name = first(manager_entry, "displayName") or first(manager_entry, "cn") or first(manager_entry, "sAMAccountName")
+    user["managerName"] = manager_name
+    reports = ldap_search(
+        conn,
+        BASE_DN,
+        f"(&{USER_FILTER}(manager={escape_filter_chars(dn)}))",
+        ["sAMAccountName", "displayName", "cn", "distinguishedName"],
+    )
+    user["directReports"] = sorted(
+        [
+            {
+                "dn": report["dn"],
+                "id": enc(report["dn"]),
+                "name": first(report, "displayName") or first(report, "cn") or first(report, "sAMAccountName"),
+                "username": first(report, "sAMAccountName"),
+            }
+            for report in reports
+        ],
+        key=lambda item: item["name"].lower(),
+    )
+    all_users = ldap_search(
+        conn, BASE_DN, USER_FILTER, ["sAMAccountName", "displayName", "cn", "distinguishedName"]
+    )
+    user["managers"] = sorted(
+        [
+            {
+                "dn": person["dn"],
+                "id": enc(person["dn"]),
+                "name": first(person, "displayName") or first(person, "cn") or first(person, "sAMAccountName"),
+                "username": first(person, "sAMAccountName"),
+            }
+            for person in all_users
+            if person["dn"].lower() != dn.lower()
         ],
         key=lambda item: item["name"].lower(),
     )
@@ -1061,14 +1462,181 @@ def api_user_update(user_id):
         if field not in data:
             continue
         value = optional_str(data, field) or ""
-        if field in ("displayName", "givenName", "sn") and not value and field == "displayName":
+        if field == "homeDrive":
+            value = _normalize_home_drive(value)
+        if field == "displayName" and not value:
             raise ApiError("Display name cannot be empty.")
         if value:
             changes[field] = [(MODIFY_REPLACE, [value])]
         elif field in entry and as_list(entry, field):
             changes[field] = [(MODIFY_DELETE, [])]
+    if "manager" in data:
+        value = (optional_str(data, "manager") or "").strip()
+        if value:
+            if value.lower() == dn.lower():
+                raise ApiError("A user cannot be their own manager.")
+            target = ldap_get(conn, value, ["objectClass"])
+            if not target or "user" not in {str(c).lower() for c in as_list(target, "objectClass")}:
+                raise ApiError("The manager must be a user account.", 404)
+            changes["manager"] = [(MODIFY_REPLACE, [value])]
+        elif "manager" in entry and as_list(entry, "manager"):
+            changes["manager"] = [(MODIFY_DELETE, [])]
     ldap_modify(conn, dn, changes, "Could not update the user.")
     return {"dn": dn}
+
+
+@api("/api/users/<user_id>/account", methods=("POST",))
+def api_user_account(user_id):
+    dn = dec(user_id)
+    data = read_json()
+    conn = get_ldap()
+    entry = ldap_get(conn, dn, USER_DETAIL_ATTRS)
+    if not entry:
+        raise ApiError("User not found.", 404)
+    username = first(entry, "sAMAccountName")
+    if username.lower() == SVC_USERNAME:
+        raise ApiError("The web console service account is managed by the server.", 403)
+    changes = {}
+    if "username" in data:
+        new_username = optional_str(data, "username") or ""
+        if not new_username:
+            raise ApiError("Username cannot be empty.")
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", new_username) or len(new_username) > 20:
+            raise ApiError("Username must start with a letter or digit and contain only letters, digits, dots, underscores or hyphens (maximum 20 characters).")
+        if new_username.lower() != username.lower():
+            if username.lower() in PROTECTED_USERS:
+                raise ApiError("This built-in account username cannot be changed.", 403)
+            existing = ldap_search(
+                conn, BASE_DN, f"(&{USER_FILTER}(sAMAccountName={escape_filter_chars(new_username)}))", ["distinguishedName"]
+            )
+            if any(item["dn"].lower() != dn.lower() for item in existing):
+                raise ApiError("A user with that username already exists.", 409)
+            changes["sAMAccountName"] = [(MODIFY_REPLACE, [new_username])]
+    if "upn" in data:
+        upn = optional_str(data, "upn") or ""
+        if upn:
+            if not re.match(r"^[^@\s]+@[^@\s]+$", upn) or len(upn) > 256:
+                raise ApiError("User logon name must be in the form name@realm.")
+            existing = ldap_search(
+                conn, BASE_DN, f"(&{USER_FILTER}(userPrincipalName={escape_filter_chars(upn)}))", ["distinguishedName"]
+            )
+            if any(item["dn"].lower() != dn.lower() for item in existing):
+                raise ApiError("Another user already has that user logon name.", 409)
+            changes["userPrincipalName"] = [(MODIFY_REPLACE, [upn])]
+        elif "userPrincipalName" in entry and as_list(entry, "userPrincipalName"):
+            changes["userPrincipalName"] = [(MODIFY_DELETE, [])]
+    uac = number(first(entry, "userAccountControl", "512"), 512)
+    new_uac = uac
+    if "enabled" in data:
+        if truthy(data.get("enabled")):
+            new_uac &= ~UAC_ACCOUNTDISABLE
+        else:
+            if username.lower() in ("administrator", SVC_USERNAME):
+                raise ApiError("This built-in account cannot be disabled.", 403)
+            new_uac |= UAC_ACCOUNTDISABLE
+    if "accountDisabled" in data:
+        if truthy(data.get("accountDisabled")):
+            if username.lower() in ("administrator", SVC_USERNAME):
+                raise ApiError("This built-in account cannot be disabled.", 403)
+            new_uac |= UAC_ACCOUNTDISABLE
+        else:
+            new_uac &= ~UAC_ACCOUNTDISABLE
+    new_uac = _apply_account_uac(new_uac, data)
+    if new_uac != uac:
+        changes["userAccountControl"] = [(MODIFY_REPLACE, [str(new_uac)])]
+    enc_current = first(entry, "msDS-SupportedEncryptionTypes") if "msDS-SupportedEncryptionTypes" in entry else None
+    enc_value = _encryption_types(data, enc_current)
+    if enc_value is not None:
+        if enc_value == 0:
+            if enc_current is not None:
+                changes["msDS-SupportedEncryptionTypes"] = [(MODIFY_DELETE, [])]
+        else:
+            changes["msDS-SupportedEncryptionTypes"] = [(MODIFY_REPLACE, [str(enc_value)])]
+    if "userWorkstations" in data:
+        raw = optional_str(data, "userWorkstations") or ""
+        if raw:
+            value = ",".join(part.strip() for part in raw.split(",") if part.strip())
+            if len(value) > 255:
+                raise ApiError("Log on to is too long (maximum 255 characters).")
+            if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*(,[A-Za-z0-9][A-Za-z0-9._-]*)*$", value):
+                raise ApiError("Log on to must be a comma-separated list of computer names.")
+            changes["userWorkstations"] = [(MODIFY_REPLACE, [value])]
+        elif "userWorkstations" in entry and as_list(entry, "userWorkstations"):
+            changes["userWorkstations"] = [(MODIFY_DELETE, [])]
+    if "logonHours" in data:
+        packed = _logon_hours_bytes(data.get("logonHours"))
+        if packed is None:
+            if "logonHours" in entry and as_list(entry, "logonHours"):
+                changes["logonHours"] = [(MODIFY_DELETE, [])]
+        else:
+            changes["logonHours"] = [(MODIFY_REPLACE, [packed])]
+    if "accountExpires" in data:
+        raw = data.get("accountExpires")
+        if raw in (None, ""):
+            changes["accountExpires"] = [(MODIFY_REPLACE, ["0"])]
+        else:
+            changes["accountExpires"] = [(MODIFY_REPLACE, [_account_expires_filetime(raw)])]
+    if "dialIn" in data:
+        choice = str(data.get("dialIn") or "").strip().lower()
+        if choice == "allow":
+            changes["msNPAllowDialin"] = [(MODIFY_REPLACE, ["TRUE"])]
+        elif choice == "deny":
+            changes["msNPAllowDialin"] = [(MODIFY_REPLACE, ["FALSE"])]
+        elif choice in ("policy", ""):
+            if "msNPAllowDialin" in entry and as_list(entry, "msNPAllowDialin"):
+                changes["msNPAllowDialin"] = [(MODIFY_DELETE, [])]
+        else:
+            raise ApiError("Dial-in setting must be allow, deny or policy.")
+    if "mustChange" in data:
+        current_must = _must_change_flag(entry)
+        want = truthy(data.get("mustChange"))
+        if want and not current_must:
+            changes["pwdLastSet"] = [(MODIFY_REPLACE, ["0"])]
+        elif not want and current_must:
+            changes["pwdLastSet"] = [(MODIFY_REPLACE, [_filetime_now()])]
+    ldap_modify(conn, dn, changes, "Could not update the account settings.")
+    if "cannotChangePassword" in data:
+        _acl_request("set", dn, truthy(data.get("cannotChangePassword")))
+    return {"dn": dn}
+
+
+@api("/api/users/<user_id>/primary-group", methods=("POST",))
+def api_user_primary_group(user_id):
+    dn = dec(user_id)
+    data = read_json()
+    group_dn = require_str(data, "group", "Group")
+    conn = get_ldap()
+    entry = ldap_get(conn, dn, ["sAMAccountName", "primaryGroupID"])
+    if not entry:
+        raise ApiError("User not found.", 404)
+    if first(entry, "sAMAccountName").lower() == SVC_USERNAME:
+        raise ApiError("The web console service account primary group cannot be changed.", 403)
+    group = ldap_get(conn, group_dn, ["sAMAccountName", "objectClass", "objectSid", "member"])
+    if not group or "group" not in {str(c).lower() for c in as_list(group, "objectClass")}:
+        raise ApiError("Group not found.", 404)
+    target_rid = _sid_rid(first(group, "objectSid"))
+    if target_rid is None:
+        raise ApiError("Could not read the group security identifier.", 500)
+    current_rid = number(first(entry, "primaryGroupID", "513"), 513)
+    if target_rid == current_rid:
+        return {"dn": dn, "primaryGroupId": target_rid}
+    members = {str(m).lower() for m in as_list(group, "member")}
+    if dn.lower() not in members:
+        raise ApiError("Add the user to the group before you set it as the primary group.")
+    all_groups = ldap_search(
+        conn, BASE_DN, "(objectClass=group)", ["distinguishedName", "objectSid", "member"]
+    )
+    current_group = next((item for item in all_groups if _sid_rid(first(item, "objectSid")) == current_rid), None)
+    if current_group and current_group["dn"].lower() != group_dn.lower():
+        old_members = {str(m).lower() for m in as_list(current_group, "member")}
+        if dn.lower() not in old_members:
+            ldap_modify(
+                conn, current_group["dn"], {"member": [(MODIFY_ADD, [dn])]},
+                "Could not update the previous primary group.",
+            )
+    ldap_modify(conn, group_dn, {"member": [(MODIFY_DELETE, [dn])]}, "Could not update the new primary group.")
+    ldap_modify(conn, dn, {"primaryGroupID": [(MODIFY_REPLACE, [str(target_rid)])]}, "Could not set the primary group.")
+    return {"dn": dn, "primaryGroupId": target_rid}
 
 
 @api("/api/users/<user_id>", methods=("DELETE",))
@@ -1182,7 +1750,10 @@ def api_user_groups(user_id):
 # ---------------------------------------------------------------------------
 # Groups
 # ---------------------------------------------------------------------------
-GROUP_ATTRS = ["sAMAccountName", "displayName", "description", "groupType", "member", "distinguishedName", "mail"]
+GROUP_ATTRS = [
+    "sAMAccountName", "displayName", "description", "groupType", "member", "distinguishedName", "mail",
+    "info", "managedBy",
+]
 SCOPE_BITS = {2: "Global", 4: "Domain Local", 8: "Universal"}
 SCOPE_NAMES = {"global": 2, "domain local": 4, "universal": 8}
 
@@ -1202,6 +1773,8 @@ def _group_json(entry):
         "displayName": first(entry, "displayName") or first(entry, "sAMAccountName"),
         "description": first(entry, "description"),
         "mail": first(entry, "mail"),
+        "notes": first(entry, "info"),
+        "managedBy": first(entry, "managedBy"),
         "scope": scope,
         "security": security,
         "groupType": raw_type,
@@ -1253,6 +1826,9 @@ def api_group_create():
     mail = optional_str(data, "mail")
     if mail:
         attrs["mail"] = mail
+    notes = optional_str(data, "notes")
+    if notes:
+        attrs["info"] = notes
     ldap_add(conn, dn, ["top", "group"], attrs, "Could not create the group.")
     return {"dn": dn, "id": enc(dn)}
 
@@ -1285,6 +1861,25 @@ def api_group_detail(group_id):
             "type": kind,
         })
     group["members"] = members
+    managed_by = group.get("managedBy") or ""
+    if managed_by:
+        manager = ldap_get(conn, managed_by, ["displayName", "cn", "sAMAccountName"])
+        group["managedByName"] = (
+            (first(manager, "displayName") or first(manager, "cn") or first(manager, "sAMAccountName"))
+            if manager else managed_by
+        )
+    else:
+        group["managedByName"] = ""
+    parents = ldap_search(
+        conn,
+        BASE_DN,
+        f"(&(objectClass=group)(member={escape_filter_chars(dn)}))",
+        ["sAMAccountName", "displayName", "distinguishedName"],
+    )
+    group["memberOf"] = [
+        {"dn": parent["dn"], "id": enc(parent["dn"]), "name": first(parent, "displayName") or first(parent, "sAMAccountName")}
+        for parent in parents
+    ]
     return group
 
 
@@ -1293,19 +1888,29 @@ def api_group_update(group_id):
     dn = dec(group_id)
     data = read_json()
     conn = get_ldap()
-    entry = ldap_get(conn, dn, ["sAMAccountName", "distinguishedName"])
+    entry = ldap_get(
+        conn, dn, ["sAMAccountName", "distinguishedName", "description", "mail", "info", "managedBy"]
+    )
     if not entry:
         raise ApiError("Group not found.", 404)
     changes = {}
-    for field in ("displayName", "description", "mail"):
-        if field in data:
-            value = optional_str(data, field) or ""
-            if field == "displayName" and not value:
-                raise ApiError("Display name cannot be empty.")
-            if value:
-                changes[field] = [(MODIFY_REPLACE, [value])]
-            elif field in entry and as_list(entry, field):
-                changes[field] = [(MODIFY_DELETE, [])]
+    for field, attr in (("displayName", "displayName"), ("description", "description"), ("mail", "mail"), ("notes", "info")):
+        if field not in data:
+            continue
+        value = optional_str(data, field) or ""
+        if field == "displayName" and not value:
+            raise ApiError("Display name cannot be empty.")
+        if value:
+            changes[attr] = [(MODIFY_REPLACE, [value])]
+        elif attr in entry and as_list(entry, attr):
+            changes[attr] = [(MODIFY_DELETE, [])]
+    if "managedBy" in data:
+        value = (optional_str(data, "managedBy") or "").strip()
+        if value:
+            _validate_managed_by(conn, value)
+            changes["managedBy"] = [(MODIFY_REPLACE, [value])]
+        elif "managedBy" in entry and as_list(entry, "managedBy"):
+            changes["managedBy"] = [(MODIFY_DELETE, [])]
     ldap_modify(conn, dn, changes, "Could not update the group.")
     return {"dn": dn}
 
@@ -1374,6 +1979,7 @@ COMPUTER_ATTRS = [
     "location",
     "operatingSystem",
     "operatingSystemVersion",
+    "managedBy",
     "userAccountControl",
     "whenCreated",
     "distinguishedName",
@@ -1396,7 +2002,10 @@ def _computer_json(entry):
         "location": first(entry, "location"),
         "os": first(entry, "operatingSystem"),
         "osVersion": first(entry, "operatingSystemVersion"),
-        "enabled": not bool(uac & 2),
+        "managedBy": first(entry, "managedBy"),
+        "trustedForDelegation": bool(uac & UAC_TRUSTED_FOR_DELEGATION),
+        "sensitiveCannotDelegate": bool(uac & UAC_NOT_DELEGATED),
+        "enabled": not bool(uac & UAC_ACCOUNTDISABLE),
         "whenCreated": to_iso(first(entry, "whenCreated")),
         "ou": parent,
         "uac": uac,
@@ -1435,7 +2044,7 @@ def api_computer_create():
         "userAccountControl": "4096",
         "dNSHostName": f"{name}.{DOMAIN}",
     }
-    for field in ("description", "location"):
+    for field in ("description", "location", "operatingSystem", "operatingSystemVersion"):
         value = optional_str(data, field)
         if value:
             attrs[field] = value
@@ -1456,7 +2065,44 @@ def api_computer_detail(computer_id):
     entry = ldap_get(conn, dn, COMPUTER_ATTRS)
     if not entry or "computer" not in {str(c).lower() for c in as_list(entry, "objectClass")}:
         raise ApiError("Computer not found.", 404)
-    return _computer_json(entry)
+    computer = _computer_json(entry)
+    managed_by = computer.get("managedBy") or ""
+    if managed_by:
+        manager = ldap_get(conn, managed_by, ["displayName", "cn", "sAMAccountName"])
+        computer["managedByName"] = (
+            (first(manager, "displayName") or first(manager, "cn") or first(manager, "sAMAccountName"))
+            if manager else managed_by
+        )
+    else:
+        computer["managedByName"] = ""
+    groups = ldap_search(
+        conn,
+        BASE_DN,
+        f"(&(objectClass=group)(member={escape_filter_chars(dn)}))",
+        ["sAMAccountName", "displayName", "distinguishedName"],
+    )
+    member_of = {group["dn"].lower() for group in groups}
+    computer["groups"] = [
+        {"dn": group["dn"], "id": enc(group["dn"]), "name": first(group, "displayName") or first(group, "sAMAccountName")}
+        for group in groups
+    ]
+    all_groups = ldap_search(
+        conn, BASE_DN, "(objectClass=group)",
+        ["sAMAccountName", "displayName", "groupType", "distinguishedName"],
+    )
+    computer["availableGroups"] = sorted(
+        [
+            {
+                "dn": group["dn"],
+                "id": enc(group["dn"]),
+                "name": first(group, "displayName") or first(group, "sAMAccountName"),
+            }
+            for group in all_groups
+            if (number(first(group, "groupType", "0")) & 0x80000000) and group["dn"].lower() not in member_of
+        ],
+        key=lambda item: item["name"].lower(),
+    )
+    return computer
 
 
 @api("/api/computers/<computer_id>", methods=("PATCH",))
@@ -1468,14 +2114,61 @@ def api_computer_update(computer_id):
     if not entry:
         raise ApiError("Computer not found.", 404)
     changes = {}
-    for field in ("description", "location"):
+    for field in ("description", "location", "operatingSystem", "operatingSystemVersion"):
         if field in data:
             value = optional_str(data, field) or ""
             if value:
                 changes[field] = [(MODIFY_REPLACE, [value])]
             elif field in entry and as_list(entry, field):
                 changes[field] = [(MODIFY_DELETE, [])]
+    if "managedBy" in data:
+        value = (optional_str(data, "managedBy") or "").strip()
+        if value:
+            _validate_managed_by(conn, value)
+            changes["managedBy"] = [(MODIFY_REPLACE, [value])]
+        elif "managedBy" in entry and as_list(entry, "managedBy"):
+            changes["managedBy"] = [(MODIFY_DELETE, [])]
+    uac = number(first(entry, "userAccountControl", "4096"), 4096)
+    new_uac = uac
+    if "trustedForDelegation" in data:
+        if truthy(data.get("trustedForDelegation")):
+            new_uac |= UAC_TRUSTED_FOR_DELEGATION
+        else:
+            new_uac &= ~UAC_TRUSTED_FOR_DELEGATION
+    if "sensitiveCannotDelegate" in data:
+        if truthy(data.get("sensitiveCannotDelegate")):
+            new_uac |= UAC_NOT_DELEGATED
+        else:
+            new_uac &= ~UAC_NOT_DELEGATED
+    if new_uac != uac:
+        changes["userAccountControl"] = [(MODIFY_REPLACE, [str(new_uac)])]
     ldap_modify(conn, dn, changes, "Could not update the computer.")
+    return {"dn": dn}
+
+
+@api("/api/computers/<computer_id>/groups", methods=("POST",))
+def api_computer_groups(computer_id):
+    dn = dec(computer_id)
+    data = read_json()
+    group_dn = require_str(data, "group", "Group")
+    action = data.get("action")
+    if action not in ("add", "remove"):
+        raise ApiError("Action must be 'add' or 'remove'.")
+    conn = get_ldap()
+    if not ldap_get(conn, dn, ["distinguishedName"]):
+        raise ApiError("Computer not found.", 404)
+    group = ldap_get(conn, group_dn, ["sAMAccountName", "objectClass", "member"])
+    if not group or "group" not in {str(c).lower() for c in as_list(group, "objectClass")}:
+        raise ApiError("Group not found.", 404)
+    members = {str(m).lower() for m in as_list(group, "member")}
+    if action == "add":
+        if dn.lower() in members:
+            return {"dn": dn}
+        ldap_modify(conn, group_dn, {"member": [(MODIFY_ADD, [dn])]}, "Could not add the computer to the group.")
+    else:
+        if dn.lower() not in members:
+            return {"dn": dn}
+        ldap_modify(conn, group_dn, {"member": [(MODIFY_DELETE, [dn])]}, "Could not remove the computer from the group.")
     return {"dn": dn}
 
 
@@ -2222,6 +2915,437 @@ def api_password_policy_set():
     ldap_modify(conn, BASE_DN, changes, "Could not update the password policy.")
     entry = ldap_get(conn, BASE_DN, POLICY_ATTRS)
     return _policy_json(entry)
+
+
+# ---------------------------------------------------------------------------
+# Web console self-update (git watcher)
+# ---------------------------------------------------------------------------
+_update_watcher_started = False
+_update_watcher_guard = threading.Lock()
+
+
+def _now_iso():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _load_update_state():
+    try:
+        data = json.loads(UPDATE_STATE_FILE.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_update_state(state):
+    try:
+        UPDATE_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = UPDATE_STATE_FILE.with_name(UPDATE_STATE_FILE.name + ".tmp")
+        tmp.write_text(json.dumps(state, indent=2))
+        tmp.replace(UPDATE_STATE_FILE)
+    except OSError:
+        app.logger.exception("Could not save the web console update status")
+
+
+class _UpdateLock:
+    def __init__(self, blocking=True):
+        self.blocking = blocking
+        self.handle = None
+
+    def __enter__(self):
+        try:
+            import fcntl
+        except ImportError:
+            return self
+        try:
+            UPDATE_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+            self.handle = open(UPDATE_LOCK_FILE, "w")
+            flags = fcntl.LOCK_EX | (0 if self.blocking else fcntl.LOCK_NB)
+            fcntl.flock(self.handle, flags)
+        except OSError:
+            if self.handle is not None:
+                self.handle.close()
+                self.handle = None
+            raise ApiError("An update check or update is already running. Try again in a moment.", 409)
+        return self
+
+    def __exit__(self, *_exc):
+        if self.handle is not None:
+            try:
+                import fcntl
+                fcntl.flock(self.handle, fcntl.LOCK_UN)
+            except Exception:  # noqa: BLE001
+                pass
+            self.handle.close()
+            self.handle = None
+        return False
+
+
+def _git(args, timeout=60, binary=False):
+    git = shutil.which("git")
+    if not git:
+        raise ApiError("git is not installed on this host. Web console updates are not available.", 500)
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["LC_ALL"] = "C"
+    command = [git, "-c", "safe.directory=*", "-C", str(PROJECT_DIR), *args]
+    try:
+        proc = subprocess.run(command, capture_output=True, text=not binary, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        raise ApiError("The git command timed out. Check network access to the repository.", 504)
+    except OSError as exc:
+        raise ApiError(f"Could not run git: {exc}", 500)
+    if proc.returncode != 0:
+        raw = proc.stderr if proc.stderr else proc.stdout
+        text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else (raw or "")
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        detail = lines[-1] if lines else f"exit code {proc.returncode}"
+        raise ApiError(f"git {args[0]} failed: {detail[:300]}", 400)
+    return proc.stdout
+
+
+def _git_ok(args, timeout=30):
+    try:
+        _git(args, timeout=timeout)
+        return True
+    except ApiError:
+        return False
+
+
+def _commit_info(rev):
+    out = _git(["log", "-1", "--format=%H%x1f%cI%x1f%s", rev, "--"], timeout=20)
+    parts = out.strip().split("\x1f")
+    if len(parts) < 3:
+        return {"commit": rev, "short": rev[:12], "date": "", "subject": ""}
+    return {"commit": parts[0], "short": parts[0][:12], "date": parts[1], "subject": parts[2]}
+
+
+def _update_branch():
+    try:
+        name = _git(["rev-parse", "--abbrev-ref", "HEAD"], timeout=15).strip()
+        if name and name != "HEAD":
+            return name
+    except ApiError:
+        pass
+    try:
+        ref = _git(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], timeout=15).strip()
+        if ref.startswith("origin/"):
+            return ref[len("origin/"):]
+    except ApiError:
+        pass
+    return os.environ.get("WEB_UPDATE_BRANCH") or "main"
+
+
+def _safe_update_path(path):
+    if path == "requirements.txt":
+        return True
+    if not path.startswith("web/"):
+        return False
+    parts = Path(path).parts
+    return ".." not in parts and not Path(path).is_absolute()
+
+
+def _resolve_update_base(state, head):
+    recorded = (state or {}).get("webCommit") or ""
+    if recorded and _git_ok(["cat-file", "-e", f"{recorded}^{{commit}}"], timeout=15):
+        if recorded == head:
+            return recorded
+        if _git_ok(["merge-base", "--is-ancestor", head, recorded], timeout=15):
+            return recorded
+        if _git_ok(["merge-base", "--is-ancestor", recorded, head], timeout=15):
+            return head
+    return head
+
+
+def _check_web_update(force_fetch=True, lock_blocking=True):
+    state = _load_update_state()
+    try:
+        lock = _UpdateLock(blocking=lock_blocking)
+        lock.__enter__()
+    except ApiError:
+        return state
+    try:
+        result = dict(state) if isinstance(state, dict) else {}
+        result.setdefault("commits", [])
+        result.setdefault("commitCount", 0)
+        result["checkedAt"] = _now_iso()
+        result["error"] = None
+        result["git"] = False
+        result["available"] = False
+        result["conflicts"] = []
+        result["blockedReason"] = ""
+        try:
+            if _git(["rev-parse", "--is-inside-work-tree"], timeout=15).strip().lower() != "true":
+                raise ApiError("This installation is not a git checkout. Web console updates are not available.")
+            result["git"] = True
+            if not _git_ok(["remote", "get-url", "origin"], timeout=15):
+                raise ApiError("This installation has no git remote named origin. Web console updates are not available.")
+            branch = _update_branch()
+            result["branch"] = branch
+            if force_fetch:
+                _git(["fetch", "--quiet", "--no-tags", "origin"], timeout=45)
+            upstream = f"origin/{branch}"
+            if not _git_ok(["rev-parse", "--verify", "--quiet", f"{upstream}^{{commit}}"], timeout=15):
+                if force_fetch:
+                    _git(["fetch", "--quiet", "--no-tags", "origin", branch], timeout=45)
+            if not _git_ok(["rev-parse", "--verify", "--quiet", f"{upstream}^{{commit}}"], timeout=15):
+                raise ApiError(f"The remote branch origin/{branch} was not found.")
+            head = _git(["rev-parse", "HEAD"], timeout=15).strip()
+            base = _resolve_update_base(state, head)
+            result["webCommit"] = state.get("webCommit") if isinstance(state, dict) else None
+            result["current"] = _commit_info(base)
+            result["latest"] = _commit_info(upstream)
+            log_out = _git(
+                ["log", "--format=%h%x09%cI%x09%s", f"{base}..{upstream}", "--", *UPDATE_PATHS], timeout=30
+            )
+            commits = []
+            for line in log_out.splitlines():
+                if not line.strip():
+                    continue
+                parts = line.split("\t", 2)
+                if len(parts) == 3:
+                    commits.append({"short": parts[0], "date": parts[1], "subject": parts[2]})
+            result["commits"] = commits[:50]
+            result["commitCount"] = len(commits)
+            changed_out = _git(["diff", "--name-only", base, upstream, "--", *UPDATE_PATHS], timeout=30)
+            changed = [line.strip() for line in changed_out.splitlines() if line.strip()]
+            result["changedFiles"] = changed
+            conflicts = []
+            for path in changed:
+                if not _safe_update_path(path):
+                    continue
+                if _git(["diff", "--name-only", base, "--", path], timeout=20).strip():
+                    conflicts.append(path)
+                    continue
+                if not _git_ok(["cat-file", "-e", f"{base}:{path}"], timeout=15) and (PROJECT_DIR / path).exists():
+                    conflicts.append(path)
+            result["conflicts"] = sorted(set(conflicts))
+            result["available"] = len(commits) > 0
+            if result["conflicts"]:
+                result["blockedReason"] = "Local changes conflict with the update: " + ", ".join(result["conflicts"])
+        except ApiError as exc:
+            result["error"] = str(exc)
+            result["available"] = False
+            result["commits"] = []
+            result["commitCount"] = 0
+            result["changedFiles"] = []
+        except Exception as exc:  # noqa: BLE001
+            app.logger.exception("Web console update check failed")
+            result["error"] = f"Update check failed: {exc}"
+            result["available"] = False
+        result["lastUpdate"] = state.get("lastUpdate") if isinstance(state, dict) else None
+        _save_update_state(result)
+        return result
+    finally:
+        lock.__exit__(None, None, None)
+
+
+def _prune_update_backups(keep=5):
+    try:
+        items = sorted(
+            [item for item in UPDATE_BACKUP_DIR.iterdir() if item.is_dir() and item.name.startswith("web-")],
+            key=lambda item: item.name,
+            reverse=True,
+        )
+        for old in items[keep:]:
+            shutil.rmtree(old, ignore_errors=True)
+    except OSError:
+        pass
+
+
+def _schedule_web_restart():
+    supervisorctl = shutil.which("supervisorctl")
+    if not supervisorctl:
+        return False
+    command = f"sleep 2; {shlex.quote(supervisorctl)} -c {shlex.quote(str(SUPERVISOR_CONF))} restart web"
+    try:
+        subprocess.Popen(
+            ["/bin/bash", "-c", command],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True
+    except OSError:
+        return False
+
+
+def _start_update_watcher():
+    global _update_watcher_started
+    if _update_watcher_started:
+        return
+    with _update_watcher_guard:
+        if _update_watcher_started:
+            return
+        _update_watcher_started = True
+
+        def loop():
+            time.sleep(8)
+            while True:
+                try:
+                    _check_web_update(force_fetch=True, lock_blocking=False)
+                except Exception:  # noqa: BLE001
+                    app.logger.exception("Web console update check failed")
+                time.sleep(UPDATE_CHECK_INTERVAL)
+
+        threading.Thread(target=loop, name="web-console-update-watcher", daemon=True).start()
+
+
+@api("/api/system/update")
+def api_system_update_status():
+    base = {
+        "git": False,
+        "available": False,
+        "branch": "",
+        "current": None,
+        "latest": None,
+        "commits": [],
+        "commitCount": 0,
+        "changedFiles": [],
+        "conflicts": [],
+        "blockedReason": "",
+        "error": None,
+        "checkedAt": None,
+        "webCommit": None,
+        "lastUpdate": None,
+    }
+    state = _load_update_state()
+    if state:
+        base.update(state)
+    return base
+
+
+@api("/api/system/update/check", methods=("POST",))
+def api_system_update_check():
+    return _check_web_update(force_fetch=True, lock_blocking=True)
+
+
+@api("/api/system/update/apply", methods=("POST",))
+def api_system_update_apply():
+    checked = _check_web_update(force_fetch=True, lock_blocking=True)
+    if checked.get("error"):
+        raise ApiError(checked["error"])
+    if not checked.get("available"):
+        raise ApiError("No web console update is available.", 409)
+    if checked.get("conflicts"):
+        raise ApiError(checked.get("blockedReason") or "Local changes block the update.", 409)
+    try:
+        lock = _UpdateLock(blocking=False)
+        lock.__enter__()
+    except ApiError:
+        raise ApiError("Another update is already running. Try again in a moment.", 409)
+    try:
+        branch = checked.get("branch") or _update_branch()
+        upstream = f"origin/{branch}"
+        latest = _git(["rev-parse", upstream], timeout=15).strip()
+        state = _load_update_state()
+        head = _git(["rev-parse", "HEAD"], timeout=15).strip()
+        base = _resolve_update_base(state, head)
+        status_out = _git(
+            ["diff", "--name-status", "--no-renames", base, latest, "--", *UPDATE_PATHS], timeout=30
+        )
+        changes = []
+        for line in status_out.splitlines():
+            if not line.strip():
+                continue
+            parts = line.split("\t", 1)
+            if len(parts) != 2:
+                continue
+            status, path = parts[0].strip(), parts[1].strip()
+            if not _safe_update_path(path):
+                raise ApiError(f"The update contains an unsupported path: {path}")
+            changes.append((status, path))
+        if not changes:
+            raise ApiError("There are no web console file changes to apply.", 409)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        backup_dir = UPDATE_BACKUP_DIR / f"web-{stamp}"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        web_dir = PROJECT_DIR / "web"
+        if web_dir.is_dir():
+            shutil.copytree(web_dir, backup_dir / "web")
+        req_file = PROJECT_DIR / "requirements.txt"
+        if req_file.is_file():
+            shutil.copy2(req_file, backup_dir / "requirements.txt")
+        requirements_changed = any(path == "requirements.txt" for _, path in changes)
+        try:
+            for status, path in changes:
+                target = PROJECT_DIR / path
+                if status.startswith("D"):
+                    if target.exists():
+                        target.unlink()
+                    continue
+                if status.startswith(("A", "M", "T")):
+                    content = _git(["show", f"{latest}:{path}"], timeout=60, binary=True)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = target.with_name(target.name + ".update.tmp")
+                    tmp.write_bytes(content)
+                    tmp.replace(target)
+                    continue
+                raise ApiError(f"Unsupported update change for {path}: {status}")
+            if requirements_changed:
+                pip = Path("/opt/venv/bin/pip")
+                if not pip.exists():
+                    found = shutil.which("pip")
+                    pip = Path(found) if found else pip
+                if pip.is_file():
+                    proc = subprocess.run(
+                        [str(pip), "install", "--quiet", "--no-cache-dir", "-r", str(req_file)],
+                        capture_output=True, text=True, timeout=300,
+                    )
+                    if proc.returncode != 0:
+                        detail = (proc.stderr or proc.stdout or "").strip()[-400:]
+                        raise ApiError("The updated Python requirements could not be installed: " + detail)
+            check = subprocess.run(
+                [sys.executable, "-m", "py_compile", str(web_dir / "app.py")],
+                capture_output=True, text=True, timeout=30,
+            )
+            if check.returncode != 0:
+                detail = (check.stderr or check.stdout or "").strip()[-400:]
+                raise ApiError("The updated web console failed a syntax check: " + detail)
+        except Exception:
+            try:
+                if web_dir.exists():
+                    shutil.rmtree(web_dir)
+                if (backup_dir / "web").is_dir():
+                    shutil.copytree(backup_dir / "web", web_dir)
+                if (backup_dir / "requirements.txt").is_file():
+                    shutil.copy2(backup_dir / "requirements.txt", req_file)
+            except OSError:
+                app.logger.exception("Could not roll back the web console update")
+            raise
+        from_info = checked.get("current") or _commit_info(base)
+        to_info = _commit_info(latest)
+        last_update = {
+            "time": _now_iso(),
+            "from": from_info,
+            "to": to_info,
+            "commits": (checked.get("commits") or [])[:20],
+            "files": [path for _, path in changes],
+            "backup": str(backup_dir),
+            "user": session.get("username") or "",
+        }
+        new_state = {
+            "git": True,
+            "available": False,
+            "branch": branch,
+            "current": to_info,
+            "latest": to_info,
+            "commits": [],
+            "commitCount": 0,
+            "changedFiles": [],
+            "conflicts": [],
+            "blockedReason": "",
+            "error": None,
+            "checkedAt": _now_iso(),
+            "webCommit": latest,
+            "lastUpdate": last_update,
+        }
+        _save_update_state(new_state)
+        _prune_update_backups(5)
+        restarting = _schedule_web_restart()
+        return {"updated": True, "restarting": restarting, "lastUpdate": last_update, "backup": str(backup_dir)}
+    finally:
+        lock.__exit__(None, None, None)
 
 
 # ---------------------------------------------------------------------------

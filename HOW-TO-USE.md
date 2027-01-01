@@ -380,22 +380,50 @@ Click **Add user** and fill in:
 | Password / Confirm password | Required, at least 7 characters, must satisfy the domain password policy (complexity is on by default) |
 | Organizational unit | Where the user is created; defaults to the `Users` container |
 | Require password change at next sign-in | Sets `pwdLastSet = 0` so the user must change the password |
+| User cannot change password | Denies the Change Password right to the user and Everyone, like RSAT. Cannot be combined with the option above |
+| Password never expires | Sets the `DONT_EXPIRE_PASSWORD` account flag |
+| Account is disabled | Creates the account disabled; enable it later |
 | Profile fields | Job title, department, telephone, office, description |
 
 The user principal name is set to `<username>@<REALM>`.
 
 ### Manage a user
 
-Click **Manage** on a row to open the user dialog:
+Click **Manage** on a row to open the user dialog. It has tabs like the RSAT
+Active Directory Users and Computers properties dialog:
 
-- **Profile**: edit display name, first/last name, email, title, department,
-  company, phone, mobile, office, address fields, home phone and description,
-  then **Save profile**.
+- **General**: first name, initials, last name, display name, email,
+  description, office, telephone and web page. Click **Save profile**.
+- **Address**: street, P.O. Box, city, state/province, zip/postal code,
+  country/region code and name. Click **Save profile**.
+- **Account**: user logon name (UPN and pre-Windows 2000 name), account options
+  (user must change password at next logon, user cannot change password,
+  password never expires, store password using reversible encryption, account
+  is disabled, smart card required, sensitive and cannot be delegated, use only
+  Kerberos DES, AES 128, AES 256, do not require Kerberos preauthentication),
+  account expiry date, **Log on to** computer names and a **Logon hours** grid
+  (UTC). Click **Save account settings**.
+- **Profile**: profile path, logon script, home folder path and home drive
+  letter. Click **Save profile**.
+- **Telephones**: home, pager, mobile, fax, IP phone and notes. Click **Save
+  profile**.
+- **Organization**: job title, department, company, manager (choose another
+  user) and direct reports (read-only list of users whose manager is this
+  user). Click **Save profile**.
+- **Member Of**: current groups as chips. The primary group has a **Primary**
+  tag and cannot be removed here. Click `x` to remove another group; choose a
+  group in **Add to group** and click **Add to group**. To change the primary
+  group, choose one of the user's other groups in **Set primary group** and
+  click **Set primary group**.
+- **Dial-in**: network access permission (Allow access, Deny access, Control
+  access through NPS Network Policy). The value is stored in AD; this setup
+  does not include an NPS/RADIUS server.
 - **Password**: enter a new password and confirmation, optionally require a
   change at next sign-in, then **Set password**. Password changes for the
   Administrator and the console service account are blocked here.
-- **Groups**: shows current groups as chips. Click `x` to remove a group. Choose
-  a group in **Add to group** and click **Add to group**.
+
+Below the tabs:
+
 - **Account actions**: **Disable account** / **Enable account**; **Unlock
   account** appears when the account is locked.
 - **Move to container**: choose an OU or container and click **Move user**.
@@ -404,6 +432,11 @@ Click **Manage** on a row to open the user dialog:
 
 Deleting a user does not delete the computer or other objects that reference
 the user.
+
+The **User cannot change password** option is stored as two deny access
+control entries on the user object, as in RSAT: the Change Password extended
+right is denied to the user (SELF) and to Everyone. The console reads and
+writes these entries with the Samba Python modules.
 
 ## 4. Groups
 
@@ -419,7 +452,7 @@ Click **Add group** to create one:
 - **Group scope**: Global, Domain Local or Universal
 - **Group type**: Security (can be used for permissions) or Distribution (email lists only)
 - **Organizational unit**: where to create it
-- **Display name**, **Description**, **Email**: optional
+- **Display name**, **Description**, **Email**, **Notes**: optional
 
 Built-in groups (Domain Admins, Domain Users, Enterprise Admins, DnsAdmins,
 etc.) cannot be deleted. You can add or remove members in Domain Admins; the
@@ -429,11 +462,15 @@ console blocks removing the signed-in user from Domain Admins.
 
 Click **Manage**:
 
-- Edit display name, email and description with **Save details**.
+- Edit display name, email, description, notes and **Managed by** (a user,
+  group or computer) with **Save details**.
 - The **Members** table lists direct members with their type (user, computer,
   group) and a **Remove** button.
 - **Add member**: choose a user, computer or group from the list and click
   **Add member**. The list excludes objects that are already members.
+- **Member Of**: shows the groups that contain this group as chips. Click `x`
+  to remove the group from a parent group. Choose another group in **Add to
+  group** and click **Add to group** to nest this group in it.
 
 ## 5. Computers
 
@@ -442,9 +479,17 @@ in advance.
 
 - **Prestage computer**: creates a computer account with `name$` as logon name
   and `name.<domain>` as DNS host name. Choose the OU (default `Computers`),
-  optional description and location.
-- **Manage**: view details, edit description and location, enable/disable the
-  account, move it to another container, or delete it.
+  optional description, location, operating system and operating system
+  version.
+- **Manage**: tabs like RSAT:
+  - **General**: description, location and **Managed by**.
+  - **Operating System**: operating system and version (usually filled in when
+    the computer joins; editable here).
+  - **Member Of**: groups that contain the computer, with add and remove.
+  - **Delegation**: trust the computer for delegation to any service (Kerberos
+    only), and account is sensitive and cannot be delegated.
+  - **Actions**: enable/disable the account, move it to another container, or
+    delete it.
 - Domain controllers (the DC object itself and objects under the Domain
   Controllers OU) cannot be deleted from the console.
 
@@ -638,10 +683,18 @@ first if you want to control its OU.
   backups with creation time, size and archive name. **Delete** removes a
   backup. Automatic backups run at start and every `BACKUP_INTERVAL_HOURS`
   (default 24), keeping `BACKUP_KEEP` (default 7) backups.
+- **Web console update**: the console watches the git repository for changes
+  in `web/` and `requirements.txt` (at start and every 15 minutes). When an
+  update is available, the System item shows an **Update** badge and this card
+  lists the new commits. **Check now** checks immediately. **Update web
+  console** backs up the current files, applies only web console files, and
+  restarts only the web console; Samba and the domain data keep running. The
+  Samba AD code base is not changed.
 - **Logs**: choose Samba AD DC, Web console or Backup scheduler and the number
   of lines, then **Refresh**. Logs are read from `/var/log` on the host.
 
-See [README.md](README.md#backups) for backup restore guidance.
+See [README.md](README.md#backups) for backup restore guidance, and
+[README.md](README.md#web-console-updates) for update details.
 
 ## 13. Command-line equivalents
 
@@ -688,6 +741,9 @@ systemctl status samba-ad
 | Client cannot join domain | Client DNS must point only at the DC, and the client must reach the DC host IP on the AD ports |
 | Web page shows an error banner | Read the message; API errors come from the directory (for example password policy, duplicate name) or from `samba-tool` (for example DNS record already exists) |
 | Lost console password / service account | The service account `svc-web` is recreated with a new random password on restart if its credentials file or account is missing; the domain is untouched |
+| Web console update says it is not available | The project must be a git checkout with an `origin` remote and network access. Check `git -C /opt/samba-ad remote -v` on the host. The card shows the git error |
+| Web console update is blocked | Local changes to `web/` or `requirements.txt` conflict with the update. Commit or revert them (`git status -- web requirements.txt`), then check again |
+| "User cannot change password" fails | The helper uses the Samba Python modules from `/usr/bin/python3`. Check `sudo /usr/bin/python3 -c "import samba"` on the host |
 
 Service operations (run from the project directory):
 

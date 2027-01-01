@@ -171,6 +171,38 @@
     return '<div class="info-item"><div class="label">' + esc(label) + '</div><div class="value">' + value + '</div></div>';
   }
 
+  function tabsBar(tabs) {
+    return '<div class="tabs" role="tablist">' + tabs.map((tab, index) =>
+      '<button type="button" class="tab' + (index === 0 ? ' active' : '') + '" role="tab" data-tab="' + esc(tab.id) + '">' + esc(tab.label) + '</button>'
+    ).join('') + '</div>';
+  }
+
+  function bindTabs(root) {
+    const buttons = $$('.tab', root);
+    const panels = $$('.tab-panel', root);
+    buttons.forEach((btn) => btn.addEventListener('click', () => {
+      buttons.forEach((other) => other.classList.toggle('active', other === btn));
+      panels.forEach((panel) => { panel.hidden = panel.dataset.panel !== btn.dataset.tab; });
+    }));
+  }
+
+  function logonHoursHtml(days) {
+    const labels = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    const rows = (days && days.length === 7) ? days : Array.from({ length: 7 }, () => '1'.repeat(24));
+    const head = '<tr><th></th>' + Array.from({ length: 24 }, (_, hour) => '<th>' + String(hour).padStart(2, '0') + '</th>').join('') + '</tr>';
+    const body = rows.map((row, day) => '<tr><th>' + labels[day] + '</th>' +
+      Array.from({ length: 24 }, (_, hour) => '<td><input type="checkbox" data-logonday="' + day + '" data-logonhour="' + hour + '"' +
+        (String(row).charAt(hour) === '1' ? ' checked' : '') + '></td>').join('') + '</tr>').join('');
+    return '<div class="logon-hours-wrap"><table class="logon-table"><thead>' + head + '</thead><tbody>' + body +
+      '</tbody></table><div class="hint" style="margin-top:6px">Hours are in UTC. The default allows every hour of every day.</div></div>';
+  }
+
+  function dateInputValue(iso) {
+    if (!iso) return '';
+    const text = String(iso);
+    return /^\d{4}-\d{2}-\d{2}/.test(text) ? text.slice(0, 10) : '';
+  }
+
   // -----------------------------------------------------------------------
   // Modal system
   // -----------------------------------------------------------------------
@@ -345,6 +377,100 @@
     document.getElementById('sidebarBackdrop').classList.remove('show');
   }
 
+  async function refreshUpdateBadge() {
+    try {
+      const update = await api('/system/update');
+      const navItem = $('.nav-item[data-page="system"]');
+      if (!navItem) return;
+      let badge = $('.nav-badge', navItem);
+      if (update && update.available) {
+        if (!badge) {
+          badge = document.createElement('span');
+          badge.className = 'nav-badge';
+          navItem.appendChild(badge);
+        }
+        badge.textContent = 'Update';
+        navItem.classList.add('has-update');
+        if (!sessionStorage.getItem('webUpdateNoticeShown')) {
+          sessionStorage.setItem('webUpdateNoticeShown', '1');
+          toast('Web console update available. Open System to install it.');
+        }
+      } else {
+        if (badge) badge.remove();
+        navItem.classList.remove('has-update');
+      }
+    } catch (err) { /* update status is optional */ }
+  }
+
+  function updateVersionHtml(info) {
+    if (!info) return '<span class="hint">Unknown</span>';
+    return '<span class="mono">' + esc(info.short || info.commit || '') + '</span> ' + esc(info.subject || '') +
+      (info.date ? '<div class="cell-sub">' + esc(fmtDate(info.date)) + '</div>' : '');
+  }
+
+  function updateCardHtml(u) {
+    const commits = u.commits || [];
+    const blocked = !!(u.conflicts && u.conflicts.length);
+    const hasUpdate = !!u.available;
+    let body = '';
+    if (u.error) body += '<div class="note warn">' + esc(u.error) + '</div>';
+    if (hasUpdate) {
+      body += '<div class="note">A web console update is available: ' + commits.length + ' commit' +
+        (commits.length === 1 ? '' : 's') + ' change web console files. The Samba AD code base is not changed.</div>';
+    }
+    if (blocked) body += '<div class="note warn">' + esc(u.blockedReason || 'Local changes block the update.') + '</div>';
+    body += '<div class="info-grid">' +
+      infoItem('Installed web version', updateVersionHtml(u.current)) +
+      infoItem('Latest in git', updateVersionHtml(u.latest)) +
+      infoItem('Branch', esc(u.branch || '—')) +
+      infoItem('Last checked', esc(u.checkedAt ? fmtDate(u.checkedAt) : 'Not checked yet')) +
+      '</div>';
+    if (commits.length) {
+      body += '<div class="update-commits">' + commits.map((c) =>
+        '<div class="update-commit"><span class="mono">' + esc(c.short) + '</span>' +
+        '<span class="update-date">' + esc(fmtDate(c.date)) + '</span>' +
+        '<span>' + esc(c.subject) + '</span></div>'
+      ).join('') + '</div>';
+    } else if (!u.error) {
+      body += '<p class="hint" style="margin:12px 0 0">No new web console changes in the git repository.</p>';
+    }
+    if (u.lastUpdate) {
+      const to = u.lastUpdate.to || {};
+      body += '<p class="hint" style="margin:12px 0 0">Last update: ' + esc(fmtDate(u.lastUpdate.time)) +
+        ' by ' + esc(u.lastUpdate.user || 'unknown') + ' to <span class="mono">' + esc(to.short || '') + '</span>' +
+        (u.lastUpdate.backup ? ' · backup: <span class="mono">' + esc(u.lastUpdate.backup) + '</span>' : '') + '</p>';
+    }
+    return '<div class="card" id="updateCard">' +
+      '<div class="card-head"><div><h2>Web console update</h2><div class="sub">Checks the git repository for changes in web/ and requirements.txt</div></div>' +
+        '<div class="toolbar-right">' +
+          '<button class="btn btn-ghost btn-sm" id="checkUpdateBtn" type="button">' + icon('refresh') + ' Check now</button>' +
+          (hasUpdate ? '<button class="btn btn-primary btn-sm" id="applyUpdateBtn" type="button"' + (blocked ? ' disabled' : '') + '>Update web console</button>' : '') +
+        '</div></div>' +
+      '<div class="card-body">' + body + '</div>' +
+    '</div>';
+  }
+
+  function waitForWebConsoleRestart() {
+    toast('Web console update installed. Restarting the web console...');
+    setTimeout(() => {
+      const started = Date.now();
+      const timer = setInterval(async () => {
+        try {
+          const res = await fetch('/api/system/update', { credentials: 'same-origin' });
+          if (res.ok) {
+            clearInterval(timer);
+            window.location.reload();
+            return;
+          }
+        } catch (err) { /* still restarting */ }
+        if (Date.now() - started > 60000) {
+          clearInterval(timer);
+          toast('The web console did not come back in time. Refresh the page or check System logs.', 'error');
+        }
+      }, 2000);
+    }, 5000);
+  }
+
   const ROUTES = {
     dashboard: { title: 'Dashboard', render: renderDashboard },
     users: { title: 'Users', render: renderUsers },
@@ -366,6 +492,7 @@
     document.getElementById('pageTitle').textContent = route.title;
     actionsBar().innerHTML = '';
     closeSidebar();
+    refreshUpdateBadge();
     view().innerHTML = '<div class="loading"><span class="spinner"></span> Loading...</div>';
     Promise.resolve(route.render()).catch(showPageError);
   }
@@ -386,12 +513,17 @@
       $('#dashRefresh').addEventListener('click', () => navigate());
     }
     const data = await api('/overview');
+    let updateInfo = null;
+    try { updateInfo = await api('/system/update'); } catch (err) { updateInfo = null; }
     const counts = data.counts || {};
     const levels = data.levels || {};
     const services = data.services || [];
     const fsmo = data.fsmo || [];
     const serviceLabel = (name) => name === 'samba' ? 'Samba AD DC' : (name === 'web' ? 'Web console' : name);
     view().innerHTML =
+      ((updateInfo && updateInfo.available)
+        ? '<div class="note">A web console update is available. <a href="#/system">Open System to install it.</a></div>'
+        : '') +
       '<div class="stats-grid grid">' +
         statCard('users', 'Users', counts.users || 0, 'indigo', 'users') +
         statCard('groups', 'Groups', counts.groups || 0, 'green', 'groups') +
@@ -484,6 +616,7 @@
     badges.push(user.enabled ? '<span class="badge badge-green">Enabled</span>' : '<span class="badge badge-red">Disabled</span>');
     if (user.locked) badges.push('<span class="badge badge-amber">Locked</span>');
     if (user.mustChangePassword && user.enabled) badges.push('<span class="badge badge-blue">Must change password</span>');
+    if (user.cannotChangePassword) badges.push('<span class="badge badge-amber">Cannot change password</span>');
     return badges.join('');
   }
 
@@ -552,7 +685,11 @@
         inputField('Confirm password', 'confirm', '', { type: 'password', required: true, autocomplete: 'new-password' }) +
       '</div>' +
       selectField('Organizational unit', 'ou', containers, containers[0].value) +
+      '<div class="section-title" style="margin-top:16px">Account options</div>' +
       checkField('Require password change at next sign-in', 'mustChange') +
+      checkField('User cannot change password', 'cannotChange', false, 'Deny the Change Password permission to the user and Everyone, like RSAT.') +
+      checkField('Password never expires', 'neverExpires') +
+      checkField('Account is disabled', 'accountDisabled') +
       '<div class="section-title" style="margin-top:16px">Profile (optional)</div>' +
       '<div class="field-row">' + inputField('Job title', 'title', '') + inputField('Department', 'department', '') + '</div>' +
       '<div class="field-row">' + inputField('Telephone', 'telephoneNumber', '') + inputField('Office', 'physicalDeliveryOfficeName', '') + '</div>' +
@@ -562,6 +699,9 @@
       onSubmit: async (form) => {
         const values = readForm(form);
         if (values.password !== values.confirm) throw new Error('Passwords do not match.');
+        if (values.mustChange && values.cannotChange) {
+          throw new Error('A user who must change the password at next sign-in must be allowed to change it.');
+        }
         await api('/users', {
           method: 'POST',
           body: {
@@ -569,7 +709,8 @@
             sn: values.sn, mail: values.mail, password: values.password, ou: values.ou,
             title: values.title, department: values.department, telephoneNumber: values.telephoneNumber,
             physicalDeliveryOfficeName: values.physicalDeliveryOfficeName, description: values.description,
-            mustChange: values.mustChange
+            mustChange: values.mustChange, cannotChangePassword: values.cannotChange,
+            passwordNeverExpires: values.neverExpires, accountDisabled: values.accountDisabled
           }
         });
         toast('User created');
@@ -600,18 +741,43 @@
   async function openUserModal(id) {
     const user = await api('/users/' + encodeURIComponent(id));
     const containers = await containerOptions('move');
-    const groupChips = (user.groups || []).length
-      ? user.groups.map((g) =>
-          '<span class="chip">' + esc(g.name) +
-          '<button type="button" title="Remove from group" data-group-remove="' + esc(g.dn) + '">&times;</button></span>'
+    const groupItems = user.groups || [];
+    const groupChips = groupItems.length
+      ? groupItems.map((g) =>
+          '<span class="chip' + (g.primary ? ' chip-primary' : '') + '">' + esc(g.name) +
+          (g.primary
+            ? ' <span class="chip-tag">Primary</span>'
+            : '<button type="button" title="Remove from group" data-group-remove="' + esc(g.dn) + '">&times;</button>') +
+          '</span>'
         ).join('')
       : '<span class="hint">Not a member of any group.</span>';
     const groupOptions = (user.availableGroups || []).map((g) => ({ value: g.dn, label: g.name }));
+    const primaryOptions = groupItems.filter((g) => !g.primary).map((g) => ({ value: g.dn, label: g.name }));
 
-    const profileFields = USER_FORM_FIELDS.map(([name, label, key], index) => {
-      const field = inputField(label, 'f_' + name, user[key] || '', { type: name === 'mail' ? 'email' : 'text' });
-      return index === 0 ? field : field;
-    }).join('');
+    const userField = (name, label, key, opts = {}) => {
+      const value = user[key || name];
+      return inputField(label, 'f_' + name, value === undefined || value === null ? '' : value, opts);
+    };
+    const managerOptions = [{ value: '', label: '(No manager)' }]
+      .concat((user.managers || []).map((m) => ({ value: m.dn, label: m.name + (m.username ? ' (' + m.username + ')' : '') })));
+    const directReports = (user.directReports || []).length
+      ? '<div class="chip-list">' + user.directReports.map((r) => '<span class="chip">' + esc(r.name) + '</span>').join('') + '</div>'
+      : '<span class="hint">No direct reports.</span>';
+
+    const tabs = [
+      { id: 'general', label: 'General' },
+      { id: 'address', label: 'Address' },
+      { id: 'account', label: 'Account' },
+      { id: 'profile', label: 'Profile' },
+      { id: 'phones', label: 'Telephones' },
+      { id: 'org', label: 'Organization' },
+      { id: 'groups', label: 'Member Of' },
+      { id: 'dialin', label: 'Dial-in' },
+      { id: 'password', label: 'Password' }
+    ];
+    const saveProfileBtn = '<div class="inline-row" style="margin-top:12px"><button type="button" class="btn btn-primary js-save-profile">Save profile</button></div>';
+    const accountErrorNote = user.cannotChangePasswordError
+      ? '<div class="note warn">' + esc(user.cannotChangePasswordError) + '</div>' : '';
 
     let html =
       '<div class="info-grid">' +
@@ -620,32 +786,139 @@
         infoItem('Account status', '<div class="badges">' + userStatusBadges(user) + '</div>') +
         infoItem('Location', '<span title="' + esc(user.ou) + '">' + esc(shortDn(user.ou)) + '</span>') +
         infoItem('Password last set', esc(fmtDate(user.passwordLastSet))) +
-        infoItem('Created', esc(fmtDate(user.whenCreated))) +
+        infoItem('Account expires', esc(user.accountExpires ? fmtDate(user.accountExpires) : 'Never')) +
       '</div>' +
       '<hr class="divider">' +
-      '<div class="section-title">Profile</div>' +
-      '<div class="field-row">' + profileFields + '</div>' +
-      textareaField('Description', 'f_description', user.description || '') +
-      '<div class="inline-row" style="margin-top:12px"><button type="button" class="btn btn-primary" id="saveUserProfile">Save profile</button></div>' +
-      '<hr class="divider">' +
-      '<div class="section-title">Password</div>' +
-      (user.protected
-        ? '<div class="note warn">This account is protected. Change the Administrator password with the setup environment or samba-tool.</div>'
-        : '<div class="field-row">' +
-            inputField('New password', 'newPassword', '', { type: 'password', autocomplete: 'new-password' }) +
-            inputField('Confirm password', 'newPasswordConfirm', '', { type: 'password', autocomplete: 'new-password' }) +
-          '</div>' +
-          checkField('Require password change at next sign-in', 'pwdMustChange') +
-          '<div class="inline-row"><button type="button" class="btn btn-ghost" id="setUserPassword">' + icon('key') + ' Set password</button></div>') +
-      '<hr class="divider">' +
-      '<div class="section-title">Groups</div>' +
-      '<div class="chip-list" style="margin-bottom:10px">' + groupChips + '</div>' +
-      (groupOptions.length
-        ? '<div class="inline-row">' +
-            selectField('Add to group', 'addGroup', groupOptions, groupOptions[0].value) +
-            '<button type="button" class="btn btn-ghost" id="addUserToGroup">Add to group</button>' +
-          '</div>'
-        : '') +
+      tabsBar(tabs) +
+      '<div class="tab-panel" data-panel="general">' +
+        '<div class="field-row">' +
+          userField('givenName', 'First name', 'firstName') +
+          userField('initials', 'Initials', 'initials') +
+        '</div>' +
+        '<div class="field-row">' +
+          userField('sn', 'Last name', 'lastName') +
+          userField('displayName', 'Display name', 'displayName', { required: true }) +
+        '</div>' +
+        userField('mail', 'Email', 'email', { type: 'email' }) +
+        userField('description', 'Description', 'description') +
+        '<div class="field-row">' +
+          userField('physicalDeliveryOfficeName', 'Office', 'office') +
+          userField('telephoneNumber', 'Telephone number', 'phone') +
+        '</div>' +
+        userField('wWWHomePage', 'Web page', 'webPage') +
+        saveProfileBtn +
+      '</div>' +
+      '<div class="tab-panel" data-panel="address" hidden>' +
+        userField('streetAddress', 'Street', 'streetAddress') +
+        '<div class="field-row">' +
+          userField('postOfficeBox', 'P.O. Box', 'poBox') +
+          userField('l', 'City', 'city') +
+        '</div>' +
+        '<div class="field-row">' +
+          userField('st', 'State / province', 'state') +
+          userField('postalCode', 'Zip / Postal code', 'postalCode') +
+        '</div>' +
+        '<div class="field-row">' +
+          userField('c', 'Country / region code', 'country', { placeholder: 'US' }) +
+          userField('co', 'Country / region name', 'countryName') +
+        '</div>' +
+        saveProfileBtn +
+      '</div>' +
+      '<div class="tab-panel" data-panel="account" hidden>' +
+        accountErrorNote +
+        '<div class="field-row">' +
+          userField('username', 'User logon name (pre-Windows 2000)', 'username', { required: true, hint: 'Up to 20 characters.' }) +
+          userField('upn', 'User logon name', 'upn', { placeholder: user.username + '@' + META.realm }) +
+        '</div>' +
+        '<div class="section-title" style="margin-top:16px">Account options</div>' +
+        checkField('User must change password at next logon', 'accMustChange', !!user.mustChangePassword) +
+        checkField('User cannot change password', 'accCannotChange', !!user.cannotChangePassword, 'Deny the Change Password permission to the user and Everyone, like RSAT.') +
+        checkField('Password never expires', 'accNeverExpires', !!user.passwordNeverExpires) +
+        checkField('Store password using reversible encryption', 'accReversible', !!user.reversibleEncryption) +
+        checkField('Account is disabled', 'accDisabled', !user.enabled) +
+        checkField('Smart card is required for interactive logon', 'accSmartcard', !!user.smartcardRequired) +
+        checkField('Account is sensitive and cannot be delegated', 'accNotDelegated', !!user.sensitiveCannotDelegate) +
+        checkField('Use only Kerberos DES encryption types for this account', 'accUseDes', !!user.useDesKeyOnly) +
+        checkField('This account supports Kerberos AES 128 bit encryption', 'accAes128', !!user.aes128) +
+        checkField('This account supports Kerberos AES 256 bit encryption', 'accAes256', !!user.aes256) +
+        checkField('Do not require Kerberos preauthentication', 'accDontReqPreauth', !!user.dontReqPreauth) +
+        '<div class="section-title" style="margin-top:16px">Account expires</div>' +
+        inputField('Account expires', 'accExpires', dateInputValue(user.accountExpires), { type: 'date', hint: 'Leave empty for never. The account expires at the end of this day.' }) +
+        '<div class="section-title" style="margin-top:16px">Log on to</div>' +
+        inputField('Computer names', 'accWorkstations', user.userWorkstations || '', { placeholder: 'PC01,PC02', hint: 'Comma-separated computer names. Leave empty to allow all computers.' }) +
+        '<div class="section-title" style="margin-top:16px">Logon hours</div>' +
+        logonHoursHtml(user.logonHours) +
+        '<div class="inline-row" style="margin-top:12px"><button type="button" class="btn btn-primary" id="saveUserAccount">Save account settings</button></div>' +
+      '</div>' +
+      '<div class="tab-panel" data-panel="profile" hidden>' +
+        userField('profilePath', 'Profile path', 'profilePath', { placeholder: '\\\\dc1\\profiles\\jdoe' }) +
+        userField('scriptPath', 'Logon script', 'scriptPath', { placeholder: 'logon.bat' }) +
+        '<div class="field-row">' +
+          userField('homeDirectory', 'Home folder (local or UNC path)', 'homeDirectory', { placeholder: '\\\\dc1\\home\\jdoe' }) +
+          userField('homeDrive', 'Connect drive letter', 'homeDrive', { placeholder: 'H:' }) +
+        '</div>' +
+        saveProfileBtn +
+      '</div>' +
+      '<div class="tab-panel" data-panel="phones" hidden>' +
+        '<div class="field-row">' +
+          userField('homePhone', 'Home', 'homePhone') +
+          userField('pager', 'Pager', 'pager') +
+        '</div>' +
+        '<div class="field-row">' +
+          userField('mobile', 'Mobile', 'mobile') +
+          userField('facsimileTelephoneNumber', 'Fax', 'fax') +
+        '</div>' +
+        userField('ipPhone', 'IP phone', 'ipPhone') +
+        textareaField('Notes', 'f_info', user.notes || '') +
+        saveProfileBtn +
+      '</div>' +
+      '<div class="tab-panel" data-panel="org" hidden>' +
+        '<div class="field-row">' +
+          userField('title', 'Job title', 'title') +
+          userField('department', 'Department', 'department') +
+        '</div>' +
+        userField('company', 'Company', 'company') +
+        selectField('Manager', 'f_manager', managerOptions, user.manager || '') +
+        '<div class="section-title" style="margin-top:16px">Direct reports</div>' +
+        directReports +
+        saveProfileBtn +
+      '</div>' +
+      '<div class="tab-panel" data-panel="groups" hidden>' +
+        '<div class="section-title">Member of</div>' +
+        '<div class="chip-list" style="margin-bottom:10px">' + groupChips + '</div>' +
+        (groupOptions.length
+          ? '<div class="inline-row">' +
+              selectField('Add to group', 'addGroup', groupOptions, groupOptions[0].value) +
+              '<button type="button" class="btn btn-ghost" id="addUserToGroup">Add to group</button>' +
+            '</div>'
+          : '') +
+        (primaryOptions.length
+          ? '<div class="inline-row" style="margin-top:14px">' +
+              selectField('Set primary group', 'primaryGroup', primaryOptions, primaryOptions[0].value) +
+              '<button type="button" class="btn btn-ghost" id="setPrimaryGroupBtn">Set primary group</button>' +
+            '</div>'
+          : '') +
+        '<div class="hint" style="margin-top:10px">The primary group is stored in the user primaryGroupID attribute, as in RSAT.</div>' +
+      '</div>' +
+      '<div class="tab-panel" data-panel="dialin" hidden>' +
+        selectField('Network Access Permission', 'dialIn', [
+          { value: 'policy', label: 'Control access through NPS Network Policy' },
+          { value: 'allow', label: 'Allow access' },
+          { value: 'deny', label: 'Deny access' }
+        ], user.dialIn || 'policy') +
+        '<div class="hint" style="margin-bottom:12px">Stored in msNPAllowDialin. This console does not include an NPS/RADIUS server.</div>' +
+        '<div class="inline-row"><button type="button" class="btn btn-primary" id="saveUserDialIn">Save dial-in settings</button></div>' +
+      '</div>' +
+      '<div class="tab-panel" data-panel="password" hidden>' +
+        (user.protected
+          ? '<div class="note warn">This account is protected. Change the Administrator password with the setup environment or samba-tool.</div>'
+          : '<div class="field-row">' +
+              inputField('New password', 'newPassword', '', { type: 'password', autocomplete: 'new-password' }) +
+              inputField('Confirm password', 'newPasswordConfirm', '', { type: 'password', autocomplete: 'new-password' }) +
+            '</div>' +
+            checkField('Require password change at next sign-in', 'pwdMustChange') +
+            '<div class="inline-row"><button type="button" class="btn btn-ghost" id="setUserPassword">' + icon('key') + ' Set password</button></div>') +
+      '</div>' +
       '<hr class="divider">' +
       '<div class="section-title">Account actions</div>' +
       '<div class="inline-row">' +
@@ -664,6 +937,7 @@
       title: user.displayName, html: html, wide: true, hideSubmit: true,
       onClose: () => {}
     });
+    bindTabs(modal.overlay);
     const form = modal.form;
 
     const reopen = () => { modal.close(); openUserModal(id).catch((err) => toast(err.message, 'error')); };
@@ -675,12 +949,72 @@
       });
     };
 
-    bind('#saveUserProfile', async () => {
+    const PROFILE_FIELDS = [
+      'displayName', 'givenName', 'initials', 'sn', 'mail', 'description',
+      'physicalDeliveryOfficeName', 'telephoneNumber', 'wWWHomePage',
+      'streetAddress', 'postOfficeBox', 'l', 'st', 'postalCode', 'c', 'co',
+      'homePhone', 'pager', 'mobile', 'facsimileTelephoneNumber', 'ipPhone', 'info',
+      'title', 'department', 'company', 'profilePath', 'scriptPath', 'homeDirectory', 'homeDrive'
+    ];
+    const saveProfile = async () => {
       const body = {};
-      USER_FORM_FIELDS.forEach(([name]) => { body[name] = form.elements['f_' + name].value; });
-      body.description = form.elements['f_description'].value;
+      PROFILE_FIELDS.forEach((name) => {
+        const el = form.elements['f_' + name];
+        if (el) body[name] = el.value;
+      });
+      if (form.elements.f_manager) body.manager = form.elements.f_manager.value;
       await api('/users/' + encodeURIComponent(id), { method: 'PATCH', body: body });
       toast('Profile saved');
+      reopen();
+    };
+    $$('.js-save-profile', modal.overlay).forEach((btn) => btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try { await saveProfile(); } catch (err) { modal.setError(err.message); btn.disabled = false; }
+    }));
+
+    bind('#saveUserAccount', async () => {
+      const mustChange = form.elements.accMustChange.checked;
+      const cannotChange = form.elements.accCannotChange.checked;
+      if (mustChange && cannotChange) {
+        throw new Error('A user who must change the password at next logon must be allowed to change it.');
+      }
+      const days = [];
+      for (let day = 0; day < 7; day += 1) {
+        let row = '';
+        for (let hour = 0; hour < 24; hour += 1) {
+          const box = form.querySelector('input[data-logonday="' + day + '"][data-logonhour="' + hour + '"]');
+          row += (box && box.checked) ? '1' : '0';
+        }
+        days.push(row);
+      }
+      const body = {
+        username: form.elements.f_username.value,
+        upn: form.elements.f_upn.value,
+        mustChange: mustChange,
+        cannotChangePassword: cannotChange,
+        passwordNeverExpires: form.elements.accNeverExpires.checked,
+        reversibleEncryption: form.elements.accReversible.checked,
+        enabled: !form.elements.accDisabled.checked,
+        smartcardRequired: form.elements.accSmartcard.checked,
+        sensitiveCannotDelegate: form.elements.accNotDelegated.checked,
+        useDesKeyOnly: form.elements.accUseDes.checked,
+        aes128: form.elements.accAes128.checked,
+        aes256: form.elements.accAes256.checked,
+        dontReqPreauth: form.elements.accDontReqPreauth.checked,
+        accountExpires: form.elements.accExpires.value,
+        userWorkstations: form.elements.accWorkstations.value,
+        logonHours: days
+      };
+      await api('/users/' + encodeURIComponent(id) + '/account', { method: 'POST', body: body });
+      toast('Account settings saved');
+      reopen();
+    });
+
+    bind('#saveUserDialIn', async () => {
+      await api('/users/' + encodeURIComponent(id) + '/account', {
+        method: 'POST', body: { dialIn: form.elements.dialIn.value }
+      });
+      toast('Dial-in settings saved');
       reopen();
     });
 
@@ -706,6 +1040,14 @@
         toast('Added to group');
         reopen();
       } catch (err) { modal.setError(err.message); }
+    });
+
+    bind('#setPrimaryGroupBtn', async () => {
+      await api('/users/' + encodeURIComponent(id) + '/primary-group', {
+        method: 'POST', body: { group: form.elements.primaryGroup.value }
+      });
+      toast('Primary group changed');
+      reopen();
     });
 
     $$('[data-group-remove]', modal.overlay).forEach((btn) => btn.addEventListener('click', async () => {
@@ -845,7 +1187,8 @@
       selectField('Organizational unit', 'ou', containers, containers[0].value) +
       inputField('Display name', 'displayName', '', { hint: 'Optional. Defaults to the group name.' }) +
       inputField('Description', 'description', '') +
-      inputField('Email', 'mail', '', { type: 'email' });
+      inputField('Email', 'mail', '', { type: 'email' }) +
+      inputField('Notes', 'notes', '');
     openModal({
       title: 'Add group', html: html, submitLabel: 'Create group',
       onSubmit: async (form) => {
@@ -854,7 +1197,8 @@
           method: 'POST',
           body: {
             name: values.name, scope: values.scope, security: values.category === 'security',
-            ou: values.ou, displayName: values.displayName, description: values.description, mail: values.mail
+            ou: values.ou, displayName: values.displayName, description: values.description,
+            mail: values.mail, notes: values.notes
           }
         });
         toast('Group created');
@@ -888,6 +1232,22 @@
         ).join('') + '</tbody></table></div>'
       : '<div class="empty" style="padding:18px">This group has no members.</div>';
 
+    const managerOptions = [{ value: '', label: '(None)' }]
+      .concat(usersData.users.map((u) => ({ value: u.dn, label: 'User: ' + u.displayName + ' (' + u.username + ')' })))
+      .concat(groupsData.groups.filter((g) => g.dn.toLowerCase() !== group.dn.toLowerCase()).map((g) => ({ value: g.dn, label: 'Group: ' + g.name })))
+      .concat(computersData.computers.map((c) => ({ value: c.dn, label: 'Computer: ' + c.name })));
+    const memberOf = group.memberOf || [];
+    const memberOfDns = new Set(memberOf.map((g) => g.dn.toLowerCase()));
+    const parentCandidates = groupsData.groups
+      .filter((g) => g.dn.toLowerCase() !== group.dn.toLowerCase() && !memberOfDns.has(g.dn.toLowerCase()))
+      .map((g) => ({ value: g.id, label: g.name }));
+    const memberOfHtml = memberOf.length
+      ? '<div class="chip-list">' + memberOf.map((g) =>
+          '<span class="chip">' + esc(g.name) +
+          '<button type="button" title="Remove from parent group" data-parent-remove="' + esc(g.id) + '">&times;</button></span>'
+        ).join('') + '</div>'
+      : '<span class="hint">This group is not a member of another group.</span>';
+
     const html =
       '<div class="info-grid">' +
         infoItem('Group name', esc(group.displayName)) +
@@ -901,6 +1261,8 @@
       '<div class="section-title">Details</div>' +
       '<div class="field-row">' + inputField('Display name', 'displayName', group.displayName) + inputField('Email', 'mail', group.mail || '', { type: 'email' }) + '</div>' +
       inputField('Description', 'description', group.description || '') +
+      inputField('Notes', 'notes', group.notes || '') +
+      selectField('Managed by', 'managedBy', managerOptions, group.managedBy || '') +
       '<div class="inline-row" style="margin-top:12px"><button type="button" class="btn btn-primary" id="saveGroupDetails">Save details</button></div>' +
       '<hr class="divider">' +
       '<div class="section-title">Members</div>' +
@@ -911,6 +1273,15 @@
             '<button type="button" class="btn btn-ghost" id="addMemberBtn">Add member</button>' +
           '</div>'
         : '<div class="hint" style="margin-top:10px">No objects are available to add.</div>') +
+      '<hr class="divider">' +
+      '<div class="section-title">Member Of</div>' +
+      '<div style="margin-bottom:10px">' + memberOfHtml + '</div>' +
+      (parentCandidates.length
+        ? '<div class="inline-row">' +
+            selectField('Add to group', 'newParent', parentCandidates, parentCandidates[0].value) +
+            '<button type="button" class="btn btn-ghost" id="addParentBtn">Add to group</button>' +
+          '</div>'
+        : '<div class="hint" style="margin-top:10px">No other groups are available.</div>') +
       (group.protected ? '' :
         '<hr class="divider"><div style="display:flex;justify-content:flex-end">' +
         '<button type="button" class="btn btn-danger-ghost" id="deleteGroupBtn">' + icon('trash') + ' Delete group</button></div>');
@@ -928,13 +1299,36 @@
           body: {
             displayName: form.elements.displayName.value,
             mail: form.elements.mail.value,
-            description: form.elements.description.value
+            description: form.elements.description.value,
+            notes: form.elements.notes.value,
+            managedBy: form.elements.managedBy.value
           }
         });
         toast('Group details saved');
         reopen();
       } catch (err) { modal.setError(err.message); } finally { saveBtn.disabled = false; }
     });
+
+    const addParentBtn = $('#addParentBtn', modal.overlay);
+    if (addParentBtn) addParentBtn.addEventListener('click', async () => {
+      try {
+        await api('/groups/' + encodeURIComponent(form.elements.newParent.value) + '/members', {
+          method: 'POST', body: { member: group.dn, action: 'add' }
+        });
+        toast('Added to parent group');
+        reopen();
+      } catch (err) { modal.setError(err.message); }
+    });
+
+    $$('[data-parent-remove]', modal.overlay).forEach((btn) => btn.addEventListener('click', async () => {
+      try {
+        await api('/groups/' + encodeURIComponent(btn.dataset.parentRemove) + '/members', {
+          method: 'POST', body: { member: group.dn, action: 'remove' }
+        });
+        toast('Removed from parent group');
+        reopen();
+      } catch (err) { modal.setError(err.message); }
+    }));
 
     const addBtn = $('#addMemberBtn', modal.overlay);
     if (addBtn) addBtn.addEventListener('click', async () => {
@@ -1035,14 +1429,21 @@
       inputField('Computer name', 'name', '', { required: true, placeholder: 'PC-001', hint: 'NetBIOS name, up to 15 characters (the $ suffix is added automatically).' }) +
       selectField('Organizational unit', 'ou', containers, containers[0].value) +
       inputField('Description', 'description', '') +
-      inputField('Location', 'location', '');
+      inputField('Location', 'location', '') +
+      '<div class="field-row">' +
+        inputField('Operating system', 'operatingSystem', '', { placeholder: 'Windows 11 Pro' }) +
+        inputField('Operating system version', 'operatingSystemVersion', '', { placeholder: '10.0.22631' }) +
+      '</div>';
     openModal({
       title: 'Prestage computer', html: html, submitLabel: 'Create computer',
       onSubmit: async (form) => {
         const values = readForm(form);
         await api('/computers', {
           method: 'POST',
-          body: { name: values.name, ou: values.ou, description: values.description, location: values.location }
+          body: {
+            name: values.name, ou: values.ou, description: values.description, location: values.location,
+            operatingSystem: values.operatingSystem, operatingSystemVersion: values.operatingSystemVersion
+          }
         });
         toast('Computer account created');
         invalidateContainers();
@@ -1054,6 +1455,25 @@
   async function openComputerModal(id) {
     const computer = await api('/computers/' + encodeURIComponent(id));
     const containers = await containerOptions('move');
+    const [usersData, groupsData, computersData] = await Promise.all([api('/users'), api('/groups'), api('/computers')]);
+    const managerOptions = [{ value: '', label: '(None)' }]
+      .concat(usersData.users.map((u) => ({ value: u.dn, label: 'User: ' + u.displayName + ' (' + u.username + ')' })))
+      .concat(groupsData.groups.map((g) => ({ value: g.dn, label: 'Group: ' + g.name })))
+      .concat(computersData.computers.filter((c) => c.dn.toLowerCase() !== computer.dn.toLowerCase()).map((c) => ({ value: c.dn, label: 'Computer: ' + c.name })));
+    const groupChips = (computer.groups || []).length
+      ? computer.groups.map((g) =>
+          '<span class="chip">' + esc(g.name) +
+          '<button type="button" title="Remove from group" data-computer-group-remove="' + esc(g.dn) + '">&times;</button></span>'
+        ).join('')
+      : '<span class="hint">Not a member of any group.</span>';
+    const groupOptions = (computer.availableGroups || []).map((g) => ({ value: g.dn, label: g.name }));
+    const tabs = [
+      { id: 'general', label: 'General' },
+      { id: 'os', label: 'Operating System' },
+      { id: 'memberof', label: 'Member Of' },
+      { id: 'delegation', label: 'Delegation' }
+    ];
+    const saveBtn = '<div class="inline-row" style="margin-top:12px"><button type="button" class="btn btn-primary js-save-computer">Save details</button></div>';
     const html =
       '<div class="info-grid">' +
         infoItem('Computer name', esc(computer.name)) +
@@ -1064,9 +1484,35 @@
         infoItem('Created', esc(fmtDate(computer.whenCreated))) +
       '</div>' +
       '<hr class="divider">' +
-      '<div class="section-title">Details</div>' +
-      '<div class="field-row">' + inputField('Description', 'description', computer.description || '') + inputField('Location', 'location', computer.location || '') + '</div>' +
-      '<div class="inline-row" style="margin-top:12px"><button type="button" class="btn btn-primary" id="saveComputerBtn">Save details</button></div>' +
+      tabsBar(tabs) +
+      '<div class="tab-panel" data-panel="general">' +
+        '<div class="field-row">' + inputField('Description', 'description', computer.description || '') + inputField('Location', 'location', computer.location || '') + '</div>' +
+        selectField('Managed by', 'managedBy', managerOptions, computer.managedBy || '') +
+        saveBtn +
+      '</div>' +
+      '<div class="tab-panel" data-panel="os" hidden>' +
+        '<div class="note">These fields are usually filled in by the computer when it joins. You can edit them here.</div>' +
+        '<div class="field-row">' +
+          inputField('Operating system', 'operatingSystem', computer.os || '') +
+          inputField('Operating system version', 'operatingSystemVersion', computer.osVersion || '') +
+        '</div>' +
+        saveBtn +
+      '</div>' +
+      '<div class="tab-panel" data-panel="memberof" hidden>' +
+        '<div class="section-title">Member of</div>' +
+        '<div class="chip-list" style="margin-bottom:10px">' + groupChips + '</div>' +
+        (groupOptions.length
+          ? '<div class="inline-row">' +
+              selectField('Add to group', 'addGroup', groupOptions, groupOptions[0].value) +
+              '<button type="button" class="btn btn-ghost" id="addComputerGroupBtn">Add to group</button>' +
+            '</div>'
+          : '') +
+      '</div>' +
+      '<div class="tab-panel" data-panel="delegation" hidden>' +
+        checkField('Trust this computer for delegation to any service (Kerberos only)', 'trustedForDelegation', !!computer.trustedForDelegation) +
+        checkField('Account is sensitive and cannot be delegated', 'sensitiveCannotDelegate', !!computer.sensitiveCannotDelegate) +
+        '<div class="inline-row"><button type="button" class="btn btn-primary" id="saveComputerDelegation">Save delegation</button></div>' +
+      '</div>' +
       '<hr class="divider">' +
       '<div class="section-title">Actions</div>' +
       '<div class="inline-row">' +
@@ -1079,20 +1525,67 @@
         '<button type="button" class="btn btn-danger-ghost" id="deleteComputerBtn" style="margin-left:auto">' + icon('trash') + ' Delete computer</button></div>' +
       '</div>';
     const modal = openModal({ title: 'Computer: ' + computer.name, html: html, wide: true, hideSubmit: true });
+    bindTabs(modal.overlay);
     const form = modal.form;
+    const reopen = () => { modal.close(); navigate(); openComputerModal(id).catch((err) => toast(err.message, 'error')); };
 
-    const saveBtn = $('#saveComputerBtn', modal.overlay);
-    saveBtn.addEventListener('click', async () => {
-      saveBtn.disabled = true;
+    const saveComputer = async () => {
+      await api('/computers/' + encodeURIComponent(id), {
+        method: 'PATCH',
+        body: {
+          description: form.elements.description.value,
+          location: form.elements.location.value,
+          operatingSystem: form.elements.operatingSystem.value,
+          operatingSystemVersion: form.elements.operatingSystemVersion.value,
+          managedBy: form.elements.managedBy.value
+        }
+      });
+    };
+    $$('.js-save-computer', modal.overlay).forEach((btn) => btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try {
+        await saveComputer();
+        toast('Computer updated');
+        reopen();
+      } catch (err) { modal.setError(err.message); btn.disabled = false; }
+    }));
+
+    const saveDelegationBtn = $('#saveComputerDelegation', modal.overlay);
+    if (saveDelegationBtn) saveDelegationBtn.addEventListener('click', async () => {
+      saveDelegationBtn.disabled = true;
       try {
         await api('/computers/' + encodeURIComponent(id), {
-          method: 'PATCH', body: { description: form.elements.description.value, location: form.elements.location.value }
+          method: 'PATCH',
+          body: {
+            trustedForDelegation: form.elements.trustedForDelegation.checked,
+            sensitiveCannotDelegate: form.elements.sensitiveCannotDelegate.checked
+          }
         });
-        toast('Computer updated');
-        modal.close();
-        navigate();
-      } catch (err) { modal.setError(err.message); } finally { saveBtn.disabled = false; }
+        toast('Delegation settings saved');
+        reopen();
+      } catch (err) { modal.setError(err.message); saveDelegationBtn.disabled = false; }
     });
+
+    const addGroupBtn = $('#addComputerGroupBtn', modal.overlay);
+    if (addGroupBtn) addGroupBtn.addEventListener('click', async () => {
+      try {
+        await api('/computers/' + encodeURIComponent(id) + '/groups', {
+          method: 'POST', body: { group: form.elements.addGroup.value, action: 'add' }
+        });
+        toast('Added to group');
+        reopen();
+      } catch (err) { modal.setError(err.message); }
+    });
+
+    $$('[data-computer-group-remove]', modal.overlay).forEach((btn) => btn.addEventListener('click', async () => {
+      try {
+        await api('/computers/' + encodeURIComponent(id) + '/groups', {
+          method: 'POST', body: { group: btn.dataset.computerGroupRemove, action: 'remove' }
+        });
+        toast('Removed from group');
+        reopen();
+      } catch (err) { modal.setError(err.message); }
+    }));
 
     const toggleBtn = $('#toggleComputerState', modal.overlay);
     toggleBtn.addEventListener('click', async () => {
@@ -1747,13 +2240,14 @@
   let logLines = '200';
 
   async function renderSystem() {
-    const data = await api('/system/status');
+    const [data, updateInfo] = await Promise.all([api('/system/status'), api('/system/update')]);
     const services = data.services || [];
     const backups = data.backups || [];
     const serviceLabel = (name) => name === 'samba' ? 'Samba AD DC' : (name === 'web' ? 'Web console' : name);
 
     view().innerHTML =
       '<div class="dash-stack">' +
+        updateCardHtml(updateInfo) +
         '<div class="card">' +
           '<div class="card-head"><div><h2>Services</h2><div class="sub">Processes supervised on this host</div></div>' +
             '<div class="toolbar-right"><button class="btn btn-ghost btn-sm" id="refreshSystemBtn">' + icon('refresh') + ' Refresh</button>' +
@@ -1797,6 +2291,50 @@
       '</div>';
 
     $('#refreshSystemBtn').addEventListener('click', () => navigate());
+
+    const checkUpdateBtn = $('#checkUpdateBtn');
+    if (checkUpdateBtn) checkUpdateBtn.addEventListener('click', async () => {
+      checkUpdateBtn.disabled = true;
+      checkUpdateBtn.innerHTML = '<span class="spinner spin"></span> Checking...';
+      try {
+        await api('/system/update/check', { method: 'POST', body: {} });
+        toast('Update check complete');
+        refreshUpdateBadge();
+        navigate();
+      } catch (err) {
+        toast(err.message, 'error');
+        checkUpdateBtn.disabled = false;
+        checkUpdateBtn.innerHTML = icon('refresh') + ' Check now';
+      }
+    });
+
+    const applyUpdateBtn = $('#applyUpdateBtn');
+    if (applyUpdateBtn) applyUpdateBtn.addEventListener('click', async () => {
+      const confirmed = await confirmDialog({
+        title: 'Update web console',
+        message: 'Install the latest web console files from the git repository?<br><br>Only <span class="mono">web/</span> and <span class="mono">requirements.txt</span> change. The Samba AD code and domain data are not touched. The web console restarts; Samba keeps running.',
+        confirmLabel: 'Update web console',
+        danger: false
+      });
+      if (!confirmed) return;
+      applyUpdateBtn.disabled = true;
+      applyUpdateBtn.innerHTML = '<span class="spinner spin"></span> Updating...';
+      try {
+        const result = await api('/system/update/apply', { method: 'POST', body: {} });
+        if (result.restarting) {
+          waitForWebConsoleRestart();
+        } else {
+          toast('Web console files updated. Restart the web console service to load them.');
+          refreshUpdateBadge();
+          navigate();
+        }
+      } catch (err) {
+        toast(err.message, 'error');
+        applyUpdateBtn.disabled = false;
+        applyUpdateBtn.innerHTML = 'Update web console';
+      }
+    });
+
     $('#restartSambaBtn').addEventListener('click', async () => {
       const btn = $('#restartSambaBtn');
       btn.disabled = true;
@@ -1857,12 +2395,23 @@
     $('#logLinesSelect').addEventListener('change', (event) => { logLines = event.target.value; loadLogs(); });
     $('#refreshLogsBtn').addEventListener('click', loadLogs);
     await loadLogs();
+
+    if (updateInfo && !updateInfo.checkedAt) {
+      api('/system/update/check', { method: 'POST', body: {} })
+        .then(() => {
+          refreshUpdateBadge();
+          if (window.location.hash === '#/system') navigate();
+        })
+        .catch(() => {});
+    }
   }
 
   // -----------------------------------------------------------------------
   // Bootstrap
   // -----------------------------------------------------------------------
   renderNav();
+  refreshUpdateBadge();
+  setInterval(refreshUpdateBadge, 120000);
   window.addEventListener('hashchange', navigate);
 
   $('#logoutBtn').addEventListener('click', async () => {
