@@ -71,8 +71,8 @@ Browser ──HTTP :8080──► web console (Flask + gunicorn)
                               │  samba-tool for DNS, GPO, backup and directory helpers
                               ▼
                         Samba AD DC process (samba --foreground)
-                        ├─ LDAP 389/636, Kerberos 88/464, SMB 445, RPC 135,
-                        │  Global Catalog 3268/3269
+                        ├─ LDAP 389/636, Kerberos 88/464, SMB 445,
+                        │  RPC 135 and dynamic 49152-65535, Global Catalog 3268/3269
                         ├─ Internal DNS (UDP/TCP 53)
                         └─ Data: /var/lib/samba, /etc/samba, /var/log/samba,
                                  /srv/samba/shares, /var/backups/samba-ad,
@@ -161,7 +161,8 @@ Fedora 44 (Samba 4.24).
 6. Runs `scripts/firewall.sh` to open the DC ports in the host firewall when
    firewalld (Fedora Server) or ufw (Debian/Ubuntu) is active. The script
    reads `WEB_PORT` from `.env` for the web console port; the AD ports are
-   fixed by Samba (see [Ports](#ports)).
+   fixed by Samba (see [Ports](#ports)). It also opens the dynamic RPC range
+   TCP 49152-65535.
 7. Waits for the web console and the DC, then prints the URL, the
    Administrator password and the log paths.
 
@@ -218,10 +219,11 @@ sudo bash scripts/uninstall.sh --purge            # remove the service and all d
 
 - Web console: `http://<host-ip>:8080/` (or `http://127.0.0.1:8080/` on the host).
 - Ports to use on the host and for clients: 53 (DNS, TCP and UDP), 88
-  (Kerberos, TCP and UDP), 135 (RPC), 137-138 (NetBIOS, UDP), 139 (NetBIOS,
-  TCP), 389 (LDAP, TCP and UDP), 445 (SMB), 464 (Kerberos password change, TCP
-  and UDP), 636 (LDAPS), 3268 and 3269 (Global Catalog) and 8080 (web
-  console). See [Ports](#ports).
+  (Kerberos, TCP and UDP), 135 (RPC endpoint mapper), 137-138 (NetBIOS, UDP),
+  139 (NetBIOS, TCP), 389 (LDAP, TCP and UDP), 445 (SMB), 464 (Kerberos
+  password change, TCP and UDP), 636 (LDAPS), 3268 and 3269 (Global Catalog),
+  49152-65535 (RPC dynamic ports, TCP) and 8080 (web console). See
+  [Ports](#ports).
 - Logs: `/var/log/samba/samba-process.log`, `/var/log/web.log`,
   `/var/log/samba-ad-backup-scheduler.log`, `/var/log/samba-ad-dns-record.log`.
 - A direct install uses the host's real IP address in AD DNS. Clients on your
@@ -343,11 +345,15 @@ These are the ports that the domain controller listens on.
 | LDAPS | 636 | TCP | - |
 | SMB | 445 | TCP | - |
 | RPC endpoint mapper | 135 | TCP | - |
+| RPC dynamic ports | 49152-65535 | TCP | - |
 | NetBIOS | 137, 138 (UDP) and 139 (TCP) | UDP + TCP | - |
 | Global Catalog | 3268, 3269 | TCP | - |
 
 - Port 53 and the AD ports are fixed by Samba and the AD protocols. Only the
   web console port changes, with `WEB_PORT` in `.env`.
+- `scripts/provision.sh` sets `rpc server dynamic port range = 49152-65535` in
+  `smb.conf` (the Samba default). Clients use port 135 to find the RPC port,
+  then connect to a port in 49152-65535. Keep this range open in the firewall.
 - Clients and the host use these ports directly. Test from the host with
   `http://127.0.0.1:8080/` (web console), `ldapsearch` on port 389,
   `smbclient -L //127.0.0.1 -U Administrator` and `dig @127.0.0.1`.
@@ -361,6 +367,7 @@ The DC needs these ports for domain clients. Open only the ports you use.
 | 53 | TCP + UDP | DNS | All clients and the DC host. Clients must query the DC here |
 | 88 | TCP + UDP | Kerberos | Domain logon, domain join |
 | 135 | TCP | RPC endpoint mapper | Windows clients, RSAT tools |
+| 49152-65535 | TCP | RPC dynamic ports | RPC services (LSA, SAM, Netlogon, GPO, RSAT) after port 135 |
 | 137, 138 | UDP | NetBIOS name and datagram | Network browsing and older clients (optional on a modern domain) |
 | 139 | TCP | NetBIOS session | Older clients (optional on a modern domain) |
 | 389 | TCP + UDP | LDAP | Web console, LDAP clients (UDP is CLDAP) |
@@ -377,9 +384,10 @@ Clients also need accurate time (NTP) for Kerberos: keep client clocks within
 
 `scripts/install.sh` opens these ports automatically when firewalld or ufw is
 active (it also runs again on each install and restarts the firewall when
-needed). The web console port comes from `WEB_PORT` in `.env`; the AD ports are
-fixed by Samba. To apply the rules again without a full reinstall, run
-`sudo bash scripts/firewall.sh`. The manual commands below do the same thing.
+needed). The web console port comes from `WEB_PORT` in `.env`; the AD ports and
+the dynamic RPC range (TCP 49152-65535) are fixed by Samba. To apply the rules
+again without a full reinstall, run `sudo bash scripts/firewall.sh`. The manual
+commands below do the same thing.
 
 On Debian/Ubuntu with ufw:
 
@@ -389,6 +397,7 @@ sudo ufw allow 53/udp
 sudo ufw allow 88/tcp
 sudo ufw allow 88/udp
 sudo ufw allow 135/tcp
+sudo ufw allow 49152:65535/tcp
 sudo ufw allow 139/tcp
 sudo ufw allow 137/udp
 sudo ufw allow 138/udp
@@ -411,7 +420,8 @@ On Fedora Server (firewalld is on by default):
 sudo firewall-cmd --permanent --add-service=dns --add-service=kerberos \
     --add-service=kpasswd --add-service=ldap --add-service=ldaps \
     --add-service=samba
-sudo firewall-cmd --permanent --add-port=135/tcp --add-port=3268/tcp \
+sudo firewall-cmd --permanent --add-port=135/tcp \
+    --add-port=49152-65535/tcp --add-port=3268/tcp \
     --add-port=3269/tcp --add-port=8080/tcp
 sudo firewall-cmd --reload
 ```

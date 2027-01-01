@@ -7,10 +7,11 @@ and restore), read [README.md](README.md).
 
 **Ports at a glance**
 
-- Host ports: 53 DNS (TCP and UDP), 88 Kerberos (TCP and UDP), 135 RPC,
-  137-138 NetBIOS (UDP), 139 NetBIOS (TCP), 389 LDAP (TCP and UDP), 445 SMB,
-  464 Kerberos password change (TCP and UDP), 636 LDAPS, 3268 and 3269 Global
-  Catalog, 8080 web console.
+- Host ports: 53 DNS (TCP and UDP), 88 Kerberos (TCP and UDP), 135 RPC
+  endpoint mapper, 137-138 NetBIOS (UDP), 139 NetBIOS (TCP), 389 LDAP (TCP
+  and UDP), 445 SMB, 464 Kerberos password change (TCP and UDP), 636 LDAPS,
+  3268 and 3269 Global Catalog, 49152-65535 RPC dynamic (TCP), 8080 web
+  console.
 - The full table is in [Ports](#ports).
 
 ## Set up as a direct install
@@ -245,11 +246,15 @@ These are the ports that the domain controller listens on on the host.
 | LDAPS | 636 | TCP | - |
 | SMB | 445 | TCP | - |
 | RPC endpoint mapper | 135 | TCP | - |
+| RPC dynamic ports | 49152-65535 | TCP | - |
 | NetBIOS | 137, 138 (UDP) and 139 (TCP) | UDP + TCP | - |
 | Global Catalog | 3268, 3269 | TCP | - |
 
 - Port 53 and the AD ports are fixed by Samba and the AD protocols. Only the
   web console port changes, with `WEB_PORT` in `.env`.
+- Samba uses TCP 135 for the RPC endpoint mapper and TCP 49152-65535 for the
+  RPC services (LSA, SAM, Netlogon and others). `smb.conf` sets
+  `rpc server dynamic port range = 49152-65535`.
 - Clients and the host use these ports directly.
 
 ## Firewall configuration
@@ -262,6 +267,7 @@ host.
 | 53 | TCP + UDP | DNS | All clients and the DC host |
 | 88 | TCP + UDP | Kerberos | Domain logon, domain join |
 | 135 | TCP | RPC endpoint mapper | Windows clients, RSAT |
+| 49152-65535 | TCP | RPC dynamic ports | RPC services (LSA, SAM, Netlogon, GPO, RSAT) after port 135 |
 | 137, 138 | UDP | NetBIOS name and datagram | Network browsing, older clients (optional) |
 | 139 | TCP | NetBIOS session | Older clients (optional) |
 | 389 | TCP + UDP | LDAP | Web console, LDAP clients (UDP is CLDAP) |
@@ -277,9 +283,10 @@ minutes of the DC.
 ### Automatic firewall setup
 
 `scripts/install.sh` opens these ports automatically when firewalld or ufw is
-active. The web console port comes from `WEB_PORT` in `.env`; the AD ports are
-fixed by Samba. To apply the rules again without a full reinstall, run
-`sudo bash scripts/firewall.sh`. The manual commands below do the same thing.
+active. The web console port comes from `WEB_PORT` in `.env`; the AD ports and
+the dynamic RPC range (TCP 49152-65535) are fixed by Samba. To apply the rules
+again without a full reinstall, run `sudo bash scripts/firewall.sh`. The manual
+commands below do the same thing.
 
 With ufw (Debian/Ubuntu):
 
@@ -289,6 +296,7 @@ sudo ufw allow 53/udp
 sudo ufw allow 88/tcp
 sudo ufw allow 88/udp
 sudo ufw allow 135/tcp
+sudo ufw allow 49152:65535/tcp
 sudo ufw allow 139/tcp
 sudo ufw allow 137/udp
 sudo ufw allow 138/udp
@@ -310,7 +318,8 @@ With firewalld (Fedora Server, on by default):
 sudo firewall-cmd --permanent --add-service=dns --add-service=kerberos \
     --add-service=kpasswd --add-service=ldap --add-service=ldaps \
     --add-service=samba
-sudo firewall-cmd --permanent --add-port=135/tcp --add-port=3268/tcp \
+sudo firewall-cmd --permanent --add-port=135/tcp \
+    --add-port=49152-65535/tcp --add-port=3268/tcp \
     --add-port=3269/tcp --add-port=8080/tcp
 sudo firewall-cmd --reload
 sudo firewall-cmd --list-all
@@ -594,8 +603,9 @@ client (see [Firewall configuration](#firewall-configuration)).
 ### Windows workstation
 
 1. Set the client's DNS server to the DC host IP and make sure the client can
-   reach the DC on ports 53, 88, 135, 389, 445, 464, 636, 3268 and 3269.
-   137-138 (UDP) and 139 (TCP) are optional for NetBIOS.
+   reach the DC on ports 53, 88, 135, 389, 445, 464, 636, 3268 and 3269,
+   and on ports 49152-65535 (TCP, RPC dynamic). 137-138 (UDP) and 139 (TCP)
+   are optional for NetBIOS.
 2. Join from an elevated PowerShell:
 
    ```powershell
@@ -670,7 +680,8 @@ systemctl status samba-ad
 | Direct install: port already in use | Stop the program that uses TCP port 53, 88, 389, 445, 636 or `WEB_PORT` (or UDP port 53, 88, 464), or change `WEB_PORT` in `.env`, then run `sudo bash scripts/install.sh` again. The error names the program that holds the busy port. Keep the other DC ports in [Ports](#ports) free too. Port 53 is often held by `systemd-resolved`, `dnsmasq` or another DNS server: stop and disable it. `scripts/prepare-host.sh` stops `systemd-resolved` automatically |
 | Direct install: DNS stops after a reboot or update | The host resolver was taken back (for example `systemd-resolved` is active again, `/etc/resolv.conf` is a symlink, or on Fedora NetworkManager rewrote it because `/etc/NetworkManager/conf.d/90-samba-ad.conf` is missing). See [Host DNS resolver configuration](#host-dns-resolver-configuration) and apply the fix commands |
 | Direct install: `dig @127.0.0.1 dc1.example.internal` fails | Check that Samba is running (`systemctl status samba-ad`), and that `/etc/resolv.conf` has `nameserver 127.0.0.1`. Check the Samba log in **System -> Logs** |
-| Clients cannot reach the DC | Open the AD ports on the DC host firewall (53, 88, 135, 389, 445, 464, 636 and others you need; see [Firewall configuration](#firewall-configuration)). From the client test `nslookup dc1.example.internal <dc-ip>` and `nc -vz <dc-ip> 445` |
+| Clients cannot reach the DC | Open the AD ports on the DC host firewall (53, 88, 135, 389, 445, 464, 636, 49152-65535 and others you need; see [Firewall configuration](#firewall-configuration)). From the client test `nslookup dc1.example.internal <dc-ip>` and `nc -vz <dc-ip> 445` |
+| RPC errors from clients (for example "RPC server is unavailable") | Open TCP port 135 and the dynamic RPC range 49152-65535 on the DC host firewall. Samba uses this range for RPC services after the client asks the endpoint mapper on port 135. Re-run `sudo bash scripts/firewall.sh` |
 | DNS forwarder change fails | The page restarts Samba and waits for LDAP; check the logs if it times out, then refresh |
 | Share not visible | Check `testparm -s` on the host and the share's `valid users`; reload happens automatically. Check the Samba log in **System -> Logs** |
 | Cannot log in after changing Domain Admins | Use an account still in Domain Admins/Enterprise Admins, or reset access with `samba-tool` on the host |

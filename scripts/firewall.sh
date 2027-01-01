@@ -5,8 +5,9 @@
 # Ports:
 #   - Web console: WEB_PORT from .env (default 8080).
 #   - AD DC ports: fixed by Samba and the AD protocols (DNS 53, Kerberos 88,
-#     kpasswd 464, LDAP 389, LDAPS 636, SMB 445, RPC 135, NetBIOS 137-139,
-#     Global Catalog 3268/3269). See README.md, Ports.
+#     kpasswd 464, LDAP 389, LDAPS 636, SMB 445, RPC endpoint mapper 135,
+#     dynamic RPC ports 49152-65535, NetBIOS 137-139, Global Catalog
+#     3268/3269). See README.md, Ports.
 # Supported firewalls: firewalld (Fedora Server) and ufw (Debian/Ubuntu).
 #
 # Exit codes: 0 = rules added,
@@ -31,6 +32,11 @@ case "$WEB_BIND" in
     *) TCP_PORTS+=("$WEB_PORT") ;;
 esac
 UDP_PORTS=(53 88 137 138 389 464)
+# Samba RPC services (LSA, SAM, Netlogon, ...) listen on ports in this range
+# after the client asks the endpoint mapper on port 135. The range matches
+# "rpc server dynamic port range" in smb.conf (default 49152-65535).
+RPC_DYNAMIC_START=49152
+RPC_DYNAMIC_END=65535
 
 if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
     for port in "${TCP_PORTS[@]}"; do
@@ -39,8 +45,9 @@ if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>
     for port in "${UDP_PORTS[@]}"; do
         firewall-cmd --permanent --add-port="${port}/udp" >/dev/null
     done
+    firewall-cmd --permanent --add-port="${RPC_DYNAMIC_START}-${RPC_DYNAMIC_END}/tcp" >/dev/null
     firewall-cmd --reload >/dev/null
-    log "Opened ports in firewalld. TCP: ${TCP_PORTS[*]}. UDP: ${UDP_PORTS[*]}."
+    log "Opened ports in firewalld. TCP: ${TCP_PORTS[*]} and ${RPC_DYNAMIC_START}-${RPC_DYNAMIC_END}. UDP: ${UDP_PORTS[*]}."
     exit 0
 fi
 
@@ -51,9 +58,10 @@ if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: a
     for port in "${UDP_PORTS[@]}"; do
         ufw allow "${port}/udp" >/dev/null
     done
-    log "Opened ports in ufw. TCP: ${TCP_PORTS[*]}. UDP: ${UDP_PORTS[*]}."
+    ufw allow "${RPC_DYNAMIC_START}:${RPC_DYNAMIC_END}/tcp" >/dev/null
+    log "Opened ports in ufw. TCP: ${TCP_PORTS[*]} and ${RPC_DYNAMIC_START}-${RPC_DYNAMIC_END}. UDP: ${UDP_PORTS[*]}."
     exit 0
 fi
 
-log "No active firewalld or ufw found. If another firewall filters inbound traffic, open these ports: TCP ${TCP_PORTS[*]}; UDP ${UDP_PORTS[*]}."
+log "No active firewalld or ufw found. If another firewall filters inbound traffic, open these ports: TCP ${TCP_PORTS[*]} and ${RPC_DYNAMIC_START}-${RPC_DYNAMIC_END}; UDP ${UDP_PORTS[*]}."
 exit 2

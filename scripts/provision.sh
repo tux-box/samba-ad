@@ -120,6 +120,7 @@ python3 "$PATCH_SMB" \
     --global "dns forwarder=$DNS_FORWARDER" \
     --global "interfaces=lo $IFACE" \
     --global "bind interfaces only=no" \
+    --global "rpc server dynamic port range=49152-65535" \
     --global "idmap_ldb:use rfc2307=yes" \
     --global "ldap server require strong auth=no" \
     --global "server role=active directory domain controller" \
